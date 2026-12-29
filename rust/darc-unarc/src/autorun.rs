@@ -137,7 +137,7 @@ fn make_executable(_path: &Path) -> std::io::Result<()> {
 pub fn run(
     command: &str,
     info: &ArchiveInfo,
-    data: &[u8],
+    data_path: &std::path::Path,
     pw: &Passwords,
     entries: &[darc_arc::directory::Entry],
     assume_yes: bool,
@@ -176,7 +176,17 @@ pub fn run(
         Layout { disk_basedir: dir.to_string_lossy().into_owned(), ..Layout::default() };
     let skip = std::collections::HashSet::new();
     println!("Extracting to {}", dir.display());
-    let code = darc_arc::extract::run_blocks(info, data, &layout, true, pw, entries, &skip, false);
+    let code = darc_arc::extract::run_blocks_from_file(
+        info,
+        data_path,
+        &layout,
+        true,
+        pw,
+        entries,
+        &skip,
+        false,
+        darc_arc::pipe::DEFAULT_MAX_CACHE as usize,
+    );
     if code != 0 {
         // A CRC failure or a bad password. Running a payload out of a tree that
         // did not extract cleanly is running something other than what was

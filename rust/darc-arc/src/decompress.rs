@@ -29,6 +29,10 @@ pub enum Error {
     WrongSize { expected: usize, got: usize },
     /// The block's unpacked bytes do not match `blCRC`.
     BadCrc { expected: u32, got: u32 },
+    /// An underlying I/O failure while streaming.
+    Io(String),
+    /// An adjacent pipeline stage closed before finishing.
+    PipeClosed,
 }
 
 impl std::fmt::Display for Error {
@@ -43,6 +47,8 @@ impl std::fmt::Display for Error {
             Error::BadCrc { expected, got } => {
                 write!(f, "CRC {got:08x}, expected {expected:08x}")
             }
+            Error::Io(msg) => write!(f, "{msg}"),
+            Error::PipeClosed => write!(f, "pipeline stage closed"),
         }
     }
 }
@@ -130,6 +136,7 @@ fn undo(method: &Method, src: &[u8], hint: usize) -> Result<Vec<u8>, Error> {
             crate::fourx4::Error::Framing(cause) => {
                 Error::Codec { method: "4x4".to_string(), detail: cause.to_string() }
             }
+            crate::fourx4::Error::Io(msg) => Error::Io(msg),
         }),
         // Decryption is in place and does not change the length, so `hint` has
         // nothing to size. A chain read straight from an archive has no key
@@ -574,6 +581,626 @@ pub fn compress_chain(compressor: &[String], src: &[u8]) -> Result<Vec<u8>, Erro
     Ok(buf)
 }
 
+// ---------------------------------------------------------------------------
+// Streaming single-stage and multi-stage chain execution
+// ---------------------------------------------------------------------------
+
+struct ReadIn<'a, R: ?Sized> {
+    reader: &'a mut R,
+    io_err: Option<std::io::Error>,
+    pipe_closed: bool,
+}
+
+impl<'a, R: std::io::Read + ?Sized> ReadIn<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        ReadIn { reader, io_err: None, pipe_closed: false }
+    }
+}
+
+impl<R: std::io::Read + ?Sized> darc_lzma::InStream for ReadIn<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, darc_lzma::StreamError> {
+        match crate::pipe::read_full(self.reader, buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    self.pipe_closed = true;
+                }
+                self.io_err = Some(e);
+                Err(darc_lzma::StreamError(darc_codecs::ffi::FREEARC_ERRCODE_IO))
+            }
+        }
+    }
+}
+
+struct WriteOut<'a, W: ?Sized> {
+    writer: &'a mut W,
+    io_err: Option<std::io::Error>,
+    pipe_closed: bool,
+}
+
+impl<'a, W: std::io::Write + ?Sized> WriteOut<'a, W> {
+    fn new(writer: &'a mut W) -> Self {
+        WriteOut { writer, io_err: None, pipe_closed: false }
+    }
+}
+
+impl<W: std::io::Write + ?Sized> darc_lzma::OutStream for WriteOut<'_, W> {
+    fn write(&mut self, data: &[u8]) -> Result<(), darc_lzma::StreamError> {
+        match self.writer.write_all(data) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    self.pipe_closed = true;
+                }
+                self.io_err = Some(e);
+                Err(darc_lzma::StreamError(darc_codecs::ffi::FREEARC_ERRCODE_IO))
+            }
+        }
+    }
+}
+
+fn map_lzma_stream_err<E: core::fmt::Debug>(
+    method: &str,
+    res: Result<(), E>,
+    in_pipe_closed: bool,
+    in_err: Option<std::io::Error>,
+    out_pipe_closed: bool,
+    out_err: Option<std::io::Error>,
+) -> Result<(), Error> {
+    if in_pipe_closed || out_pipe_closed {
+        return Err(Error::PipeClosed);
+    }
+    if let Some(e) = in_err.or(out_err) {
+        return Err(Error::Io(e.to_string()));
+    }
+    res.map_err(|e| Error::Codec { method: method.to_string(), detail: format!("{e:?}") })
+}
+
+fn io_err_to_decompress(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        Error::PipeClosed
+    } else {
+        Error::Io(e.to_string())
+    }
+}
+
+fn drive_stream<F>(
+    name: &str,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+    f: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&darc_codecs::ffi::Io) -> core::ffi::c_int,
+{
+    codec_io::run_stream(reader, writer, f).map_err(|e| match e {
+        codec_io::Error::Io(msg) => Error::Io(msg),
+        codec_io::Error::PipeClosed => Error::PipeClosed,
+        codec_io::Error::Codec(code) => {
+            Error::Codec { method: name.to_string(), detail: format!("codec returned {code}") }
+        }
+        codec_io::Error::UnsupportedRequest(what) => {
+            Error::Codec { method: name.to_string(), detail: format!("codec asked for {what:?}") }
+        }
+    })
+}
+
+fn build_lzma_props(p: &LzmaParams) -> darc_lzma::LzmaProps {
+    darc_lzma::LzmaProps {
+        lc: p.lit_context_bits as u8,
+        lp: p.lit_pos_bits as u8,
+        pb: p.pos_state_bits as u8,
+        dict_size: p.dictionary_size,
+        fb: p.num_fast_bytes,
+        mc: if p.match_finder_cycles != 0 {
+            p.match_finder_cycles
+        } else {
+            match_finder(p.match_finder).auto_mc(p.num_fast_bytes)
+        },
+        mf: match_finder(p.match_finder),
+        num_threads: 1,
+        fast_mode: p.algorithm == 0,
+        write_end_mark: true,
+    }
+}
+
+fn build_lzma2_props(p: &crate::method::Lzma2Params) -> Result<darc_lzma::Lzma2EncProps, Error> {
+    let fail = |detail: String| Error::Codec { method: "lzma2".to_string(), detail };
+    let mut props = darc_lzma::Lzma2EncProps::init();
+    props.lzma.dict_size = p.dictionary_size;
+    props.lzma.lc = p.lit_context_bits as i32;
+    props.lzma.lp = p.lit_pos_bits as i32;
+    props.lzma.pb = p.pos_state_bits as i32;
+    props.lzma.fb = p.num_fast_bytes as i32;
+    props.lzma.mc = p.match_finder_cycles;
+    props.lzma.algo = p.algorithm as i32;
+    let (bt_mode, num_hash_bytes) = match p.match_finder {
+        0 => (1, 2),
+        1 => (1, 3),
+        2 => (1, 4),
+        3 => (0, 4),
+        4 => (0, 5),
+        mf => return Err(fail(format!("match finder {mf} is not one of BT2..HT4"))),
+    };
+    props.lzma.bt_mode = bt_mode;
+    props.lzma.num_hash_bytes = num_hash_bytes;
+    let threads = crate::memlimit::compression_threads().clamp(1, i32::MAX as u64) as i32;
+    props.num_total_threads = threads;
+    props.num_block_threads_max = threads;
+    props.normalize();
+    Ok(props)
+}
+
+fn compress_one_stream(
+    method: &Method,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+    all_at_once: bool,
+    cache_budget: usize,
+) -> Result<(), Error> {
+    match method {
+        Method::Storing => {
+            std::io::copy(reader, writer).map_err(io_err_to_decompress)?;
+            Ok(())
+        }
+        Method::Fake => Ok(()),
+        Method::Crc => {
+            // Drain input so the upstream file reader computes every file's CRC32.
+            std::io::copy(reader, &mut std::io::sink()).map_err(io_err_to_decompress)?;
+            Ok(())
+        }
+        Method::Lzma(p) => {
+            let props = build_lzma_props(p);
+            let mut src = ReadIn::new(reader);
+            let mut dst = WriteOut::new(writer);
+            let res = darc_lzma::encode_stream(&mut src, &mut dst, &props);
+            map_lzma_stream_err("lzma", res, src.pipe_closed, src.io_err, dst.pipe_closed, dst.io_err)
+        }
+        Method::Lzma2(p) => {
+            let props = build_lzma2_props(p)?;
+            let mut src = ReadIn::new(reader);
+            let mut dst = WriteOut::new(writer);
+            let res = darc_lzma::lzma2_enc::compress_stream(&mut src, &mut dst, &props);
+            map_lzma_stream_err("lzma2", res, src.pipe_closed, src.io_err, dst.pipe_closed, dst.io_err)
+        }
+        Method::FourX4(p) => {
+            crate::fourx4::encode_stream(p, reader, writer, cache_budget, |m, chunk| {
+                compress_one_with(m, chunk, true)
+            })
+            .map_err(|e| match e {
+                crate::fourx4::Error::Inner(inner) => inner,
+                crate::fourx4::Error::ChunkSize { expected, got } => {
+                    Error::WrongSize { expected, got }
+                }
+                crate::fourx4::Error::Framing(cause) => {
+                    Error::Codec { method: "4x4".to_string(), detail: cause.to_string() }
+                }
+                crate::fourx4::Error::Io(msg) => Error::Io(msg),
+            })
+        }
+        Method::Tornado(p) => {
+            let m = darc_codecs::tornado::encode::PackMethod {
+                number: p.number as core::ffi::c_int,
+                encoding_method: p.encoding_method as core::ffi::c_int,
+                find_tables: p.find_tables != 0,
+                hash_row_width: p.hash_row_width as core::ffi::c_int,
+                hashsize: p.hashsize,
+                caching_finder: p.caching_finder as core::ffi::c_int,
+                buffer: p.buffer,
+                match_parser: p.match_parser as core::ffi::c_int,
+                hash3: p.hash3 as core::ffi::c_int,
+                shift: p.shift as core::ffi::c_int,
+                update_step: p.update_step as core::ffi::c_int,
+                auxhash_size: p.auxhash_size,
+                auxhash_row_width: p.auxhash_row_width as core::ffi::c_int,
+            };
+            drive_stream("tor", reader, writer, |io| {
+                darc_codecs::tornado::encode::compress(m, io, all_at_once)
+            })
+        }
+        Method::Ppmd(p) => drive_stream("ppmd", reader, writer, |io| {
+            darc_codecs::ppmd::compress(io, p.order, p.mem, p.mr_method)
+        }),
+        Method::Rep(p) => drive_stream("rep", reader, writer, |io| {
+            darc_codecs::rep::compress(
+                io,
+                p.block_size,
+                p.min_compression as core::ffi::c_int,
+                p.min_match_len as core::ffi::c_int,
+                p.barrier as core::ffi::c_int,
+                p.smallest_len as core::ffi::c_int,
+                p.hash_size_log as core::ffi::c_int,
+                p.amplifier as core::ffi::c_int,
+            )
+        }),
+        Method::Grzip(p) => drive_stream("grzip", reader, writer, |io| {
+            darc_codecs::grzip::stream::compress(
+                io,
+                p.method as core::ffi::c_int,
+                p.block_size as core::ffi::c_int,
+                core::ffi::c_int::from(p.enable_lzp),
+                p.min_match_len as core::ffi::c_int,
+                p.hash_size_log as core::ffi::c_int,
+                core::ffi::c_int::from(p.alternative_bwt_sort),
+                core::ffi::c_int::from(p.adaptive_block_size),
+                core::ffi::c_int::from(p.delta_filter),
+            )
+        }),
+        Method::Exe => drive_stream("exe", reader, writer, |io| {
+            darc_codecs::bcj::de_compress(io, darc_codecs::bcj::Direction::Encode)
+        }),
+        Method::Dict(p) => drive_stream("dict", reader, writer, |io| {
+            darc_codecs::dict_encode::compress(
+                io,
+                p.block_size,
+                p.min_compression as core::ffi::c_int,
+                p.min_weak_chars as core::ffi::c_int,
+                p.min_large_cnt as core::ffi::c_int,
+                p.min_medium_cnt as core::ffi::c_int,
+                p.min_small_cnt as core::ffi::c_int,
+                p.min_ratio as core::ffi::c_int,
+            )
+        }),
+        Method::Lzp(p) => drive_stream("lzp", reader, writer, |io| {
+            darc_codecs::lzp::compress(
+                io,
+                p.block_size,
+                p.min_compression as core::ffi::c_int,
+                p.min_match_len,
+                p.hash_size_log,
+                p.barrier,
+                p.smallest_len,
+            )
+        }),
+        Method::Delta(p) => drive_stream("delta", reader, writer, |io| {
+            darc_codecs::delta::compress(io, p.block_size, p.extended_tables)
+        }),
+        Method::Dispack(p) => drive_stream("dispack", reader, writer, |io| {
+            darc_codecs::dispack::encode::compress(io, p.block_size)
+        }),
+        Method::Tta(p) => drive_stream("tta", reader, writer, |io| {
+            darc_codecs::tta::compress(
+                io,
+                p.level,
+                p.skip_header,
+                p.is_float,
+                p.num_chan,
+                p.word_size,
+                p.offset,
+                p.extra,
+            )
+        }),
+        Method::Mm(p) => drive_stream("mm", reader, writer, |io| {
+            darc_codecs::mm::compress(
+                io,
+                p.level,
+                p.skip_header,
+                p.is_float,
+                p.num_chan,
+                p.word_size,
+                p.offset,
+                p.extra,
+            )
+        }),
+        Method::Bsc(p) => drive_stream("bsc", reader, writer, |io| {
+            darc_codecs::bsc::compress_stream(
+                io,
+                p.block_size,
+                p.lzp_hash_size,
+                p.lzp_min_len,
+                p.block_sorter,
+                p.coder,
+            )
+        }),
+        Method::Lz4(p) => drive_stream("lz4", reader, writer, |io| {
+            darc_codecs::lz4::compress_stream(io, p.compressor, p.block_size, p.min_compression)
+        }),
+        Method::Zstd(p) => drive_stream("zstd", reader, writer, |io| {
+            darc_codecs::zstd::compress_stream(
+                io,
+                darc_codecs::zstd::Params {
+                    level: p.level,
+                    window_log: p.window_log,
+                    workers: p.workers,
+                },
+            )
+        }),
+        Method::Encryption(e) => e.apply_stream(reader, writer, true).map_err(|err| match err {
+            crate::encryption::Error::Io(msg) => Error::Io(msg),
+            other @ (crate::encryption::Error::BadMethod(_)
+            | crate::encryption::Error::BadPassword
+            | crate::encryption::Error::Cipher(_)
+            | crate::encryption::Error::NoEntropy
+            | crate::encryption::Error::BadHex { .. }) => {
+                Error::Codec { method: e.show_stored(), detail: other.to_string() }
+            }
+        }),
+        Method::Unsupported(name) => match crate::external::is_external(name) {
+            true => crate::external::compress_stream(name, reader, writer)
+                .map_err(|detail| Error::Codec { method: name.clone(), detail }),
+            false => Err(Error::Unsupported(name.clone())),
+        },
+    }
+}
+
+fn decompress_one_stream(
+    method: &Method,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+    cache_budget: usize,
+) -> Result<(), Error> {
+    match method {
+        Method::Storing => {
+            std::io::copy(reader, writer).map_err(io_err_to_decompress)?;
+            Ok(())
+        }
+        Method::Fake | Method::Crc => Ok(()),
+        Method::Lzma(params) => {
+            let props = params.props();
+            let mut src = ReadIn::new(reader);
+            let mut dst = WriteOut::new(writer);
+            let res = darc_lzma::decode_stream::decode_stream(&mut src, &mut dst, &props).map(|_| ());
+            map_lzma_stream_err("lzma", res, src.pipe_closed, src.io_err, dst.pipe_closed, dst.io_err)
+        }
+        Method::Lzma2(_) => {
+            let mut src = ReadIn::new(reader);
+            let mut dst = WriteOut::new(writer);
+            let res = darc_lzma::lzma2_dec::decode_lzma2_stream(&mut src, &mut dst).map(|_| ());
+            map_lzma_stream_err("lzma2", res, src.pipe_closed, src.io_err, dst.pipe_closed, dst.io_err)
+        }
+        Method::Ppmd(p) => drive_stream("ppmd", reader, writer, |io| {
+            darc_codecs::ppmd::decompress(io, p.order, p.mem, p.mr_method)
+        }),
+        Method::Tornado(_) => {
+            drive_stream("tor", reader, writer, darc_codecs::tornado::decode::decompress)
+        }
+        Method::Rep(p) => {
+            drive_stream("rep", reader, writer, |io| darc_codecs::rep::decompress(io, p.block_size))
+        }
+        Method::Grzip(_) => {
+            drive_stream("grzip", reader, writer, darc_codecs::grzip::stream::decompress)
+        }
+        Method::Exe => drive_stream("exe", reader, writer, |io| {
+            darc_codecs::bcj::de_compress(io, darc_codecs::bcj::Direction::Decode)
+        }),
+        Method::Dict(p) => {
+            drive_stream("dict", reader, writer, |io| darc_codecs::dict::decompress(io, p.block_size))
+        }
+        Method::Lzp(p) => drive_stream("lzp", reader, writer, |io| {
+            darc_codecs::lzp::decompress(
+                io,
+                p.block_size,
+                p.min_match_len,
+                p.hash_size_log,
+                p.barrier,
+                p.smallest_len,
+            )
+        }),
+        Method::Delta(p) => drive_stream("delta", reader, writer, |io| {
+            darc_codecs::delta::decompress(io, p.block_size, p.extended_tables)
+        }),
+        Method::Dispack(p) => drive_stream("dispack", reader, writer, |io| {
+            darc_codecs::dispack::decode::decompress(io, p.block_size)
+        }),
+        Method::Tta(_) => drive_stream("tta", reader, writer, darc_codecs::tta::decompress),
+        Method::Mm(_) => drive_stream("mm", reader, writer, darc_codecs::mm::decompress),
+        Method::Zstd(_) => {
+            drive_stream("zstd", reader, writer, darc_codecs::zstd::decompress_stream)
+        }
+        Method::Bsc(_) => drive_stream("bsc", reader, writer, darc_codecs::bsc::decompress_stream),
+        Method::Lz4(p) => drive_stream("lz4", reader, writer, |io| {
+            darc_codecs::lz4::decompress_stream(io, p.block_size)
+        }),
+        Method::FourX4(p) => {
+            crate::fourx4::decode_stream(p, reader, writer, cache_budget, |inner, chunk, orig| {
+                undo(inner, chunk, orig)
+            })
+            .map_err(|e| match e {
+                crate::fourx4::Error::Inner(inner) => inner,
+                crate::fourx4::Error::ChunkSize { expected, got } => {
+                    Error::WrongSize { expected, got }
+                }
+                crate::fourx4::Error::Framing(cause) => {
+                    Error::Codec { method: "4x4".to_string(), detail: cause.to_string() }
+                }
+                crate::fourx4::Error::Io(msg) => Error::Io(msg),
+            })
+        }
+        Method::Encryption(e) => e.apply_stream(reader, writer, false).map_err(|err| match err {
+            crate::encryption::Error::Io(msg) => Error::Io(msg),
+            other @ (crate::encryption::Error::BadMethod(_)
+            | crate::encryption::Error::BadPassword
+            | crate::encryption::Error::Cipher(_)
+            | crate::encryption::Error::NoEntropy
+            | crate::encryption::Error::BadHex { .. }) => {
+                Error::Codec { method: e.show_stored(), detail: other.to_string() }
+            }
+        }),
+        Method::Unsupported(name) => match crate::external::is_external(name) {
+            true => crate::external::decompress_stream(name, reader, writer)
+                .map_err(|detail| Error::Codec { method: name.clone(), detail }),
+            false => Err(Error::Unsupported(name.clone())),
+        },
+    }
+}
+
+fn finish_pipeline_errors(results: Vec<Result<(), Error>>) -> Result<(), Error> {
+    let mut first_pipe_closed = false;
+    for r in results {
+        match r {
+            Ok(()) => {}
+            Err(Error::PipeClosed) => first_pipe_closed = true,
+            Err(e) => return Err(e),
+        }
+    }
+    if first_pipe_closed {
+        Err(Error::PipeClosed)
+    } else {
+        Ok(())
+    }
+}
+
+/// Stream `reader` through every method in `compressor` (in compression order)
+/// into `writer`, bounding inter-stage buffering by `cache_budget`.
+pub fn compress_chain_stream(
+    compressor: &[String],
+    reader: &mut (dyn std::io::Read + Send),
+    writer: &mut (dyn std::io::Write + Send),
+    cache_budget: usize,
+) -> Result<(), Error> {
+    let chain = Method::parse_chain(compressor)
+        .ok_or_else(|| Error::BadMethod(compressor.join("+")))?;
+    if chain.is_empty() {
+        std::io::copy(reader, writer).map_err(io_err_to_decompress)?;
+        return Ok(());
+    }
+    // `fake` discards the entire block. Drain `reader` so callers feeding a
+    // bounded pipe (e.g. mixed per-type `-m1/$text=fake`) do not hit BrokenPipe;
+    // the all-fake `zero_crc` path passes `std::io::empty()` so this is free.
+    if chain.iter().any(|m| matches!(m, Method::Fake)) {
+        std::io::copy(reader, &mut std::io::sink()).map_err(io_err_to_decompress)?;
+        return Ok(());
+    }
+    if chain.len() == 1 {
+        return compress_one_stream(&chain[0], reader, writer, false, cache_budget);
+    }
+
+    let n_pipes = chain.len() - 1;
+    let per_pipe = (cache_budget / n_pipes).max(crate::pipe::MIN_CACHE_BYTES);
+    let mut pipe_writers = Vec::with_capacity(n_pipes);
+    let mut pipe_readers = Vec::with_capacity(n_pipes);
+    for _ in 0..n_pipes {
+        let (pw, pr) = crate::pipe::bounded_pipe(per_pipe, crate::pipe::PIPE_CHUNK_SIZE);
+        pipe_writers.push(pw);
+        pipe_readers.push(pr);
+    }
+
+    let last_idx = chain.len() - 1;
+    let last_method = &chain[last_idx];
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_pipes);
+        {
+            let method = &chain[0];
+            let mut pw = pipe_writers.remove(0);
+            handles.push(scope.spawn(move || {
+                let res = compress_one_stream(method, reader, &mut pw, false, cache_budget);
+                match res {
+                    Ok(()) => pw.finish().map_err(io_err_to_decompress),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        for i in 1..n_pipes {
+            let method = &chain[i];
+            let mut pr = pipe_readers.remove(0);
+            let mut pw = pipe_writers.remove(0);
+            handles.push(scope.spawn(move || {
+                let res = compress_one_stream(method, &mut pr, &mut pw, false, cache_budget);
+                match res {
+                    Ok(()) => pw.finish().map_err(io_err_to_decompress),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        let mut last_reader = pipe_readers.remove(0);
+        let last_res = compress_one_stream(last_method, &mut last_reader, writer, false, cache_budget);
+        drop(last_reader);
+        let mut all = Vec::with_capacity(n_pipes + 1);
+        for h in handles {
+            match h.join() {
+                Ok(r) => all.push(r),
+                Err(_) => all.push(Err(Error::Codec {
+                    method: compressor.join("+"),
+                    detail: "compression pipeline stage panicked".to_string(),
+                })),
+            }
+        }
+        all.push(last_res);
+        all
+    });
+    finish_pipeline_errors(results)
+}
+
+/// Stream `reader` through every method in `compressor` in reverse order into
+/// `writer`, bounding inter-stage buffering by `cache_budget`.
+pub fn decompress_chain_stream(
+    compressor: &[String],
+    reader: &mut (dyn std::io::Read + Send),
+    writer: &mut (dyn std::io::Write + Send),
+    comp_size: u64,
+    orig_size: u64,
+    cache_budget: usize,
+) -> Result<(), Error> {
+    let chain = Method::parse_chain(compressor)
+        .ok_or_else(|| Error::BadMethod(compressor.join("+")))?;
+    if chain.iter().all(|m| *m == Method::Storing) {
+        std::io::copy(reader, writer).map_err(io_err_to_decompress)?;
+        return Ok(());
+    }
+    if comp_size == 0 && orig_size == 0 {
+        return Ok(());
+    }
+    let rev: Vec<Method> = chain.into_iter().rev().collect();
+    if rev.len() == 1 {
+        return decompress_one_stream(&rev[0], reader, writer, cache_budget);
+    }
+
+    let n_pipes = rev.len() - 1;
+    let per_pipe = (cache_budget / n_pipes).max(crate::pipe::MIN_CACHE_BYTES);
+    let mut pipe_writers = Vec::with_capacity(n_pipes);
+    let mut pipe_readers = Vec::with_capacity(n_pipes);
+    for _ in 0..n_pipes {
+        let (pw, pr) = crate::pipe::bounded_pipe(per_pipe, crate::pipe::PIPE_CHUNK_SIZE);
+        pipe_writers.push(pw);
+        pipe_readers.push(pr);
+    }
+
+    let last_idx = rev.len() - 1;
+    let last_method = &rev[last_idx];
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_pipes);
+        {
+            let method = &rev[0];
+            let mut pw = pipe_writers.remove(0);
+            handles.push(scope.spawn(move || {
+                let res = decompress_one_stream(method, reader, &mut pw, cache_budget);
+                match res {
+                    Ok(()) => pw.finish().map_err(io_err_to_decompress),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        for i in 1..n_pipes {
+            let method = &rev[i];
+            let mut pr = pipe_readers.remove(0);
+            let mut pw = pipe_writers.remove(0);
+            handles.push(scope.spawn(move || {
+                let res = decompress_one_stream(method, &mut pr, &mut pw, cache_budget);
+                match res {
+                    Ok(()) => pw.finish().map_err(io_err_to_decompress),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        let mut last_reader = pipe_readers.remove(0);
+        let last_res = decompress_one_stream(last_method, &mut last_reader, writer, cache_budget);
+        drop(last_reader);
+        let mut all = Vec::with_capacity(n_pipes + 1);
+        for h in handles {
+            match h.join() {
+                Ok(r) => all.push(r),
+                Err(_) => all.push(Err(Error::Codec {
+                    method: compressor.join("+"),
+                    detail: "decompression pipeline stage panicked".to_string(),
+                })),
+            }
+        }
+        all.push(last_res);
+        all
+    });
+    finish_pipeline_errors(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,7 +1288,9 @@ mod tests {
             other @ (Error::BadMethod(_)
             | Error::Unsupported(_)
             | Error::Codec { .. }
-            | Error::WrongSize { .. }) => panic!("{other:?}"),
+            | Error::WrongSize { .. }
+            | Error::Io(_)
+            | Error::PipeClosed) => panic!("{other:?}"),
         }
     }
 
@@ -671,6 +1300,85 @@ mod tests {
         let crc = crate::crc::calc(&data);
         let out = read_block(&["storing".to_string()], &data, data.len(), crc).expect("passes");
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn streaming_chains_match_in_memory_byte_for_byte() {
+        let mut data = Vec::with_capacity(200_000);
+        for i in 0..200_000u32 {
+            data.push(((i / 5).wrapping_mul(13) ^ (i % 97)) as u8);
+        }
+        let chains: &[&[&str]] = &[
+            &["storing"],
+            &["fake"],
+            &["crc"],
+            &["tor:3:1m"],
+            &["4x4:b64k:tor:3"],
+            &["lzma:256k"],
+            &["lzma2:d64k"],
+            &["rep:1m", "exe", "delta", "lzma:256k"],
+            &["dict:64k", "ppmd:4:2m"],
+            &["bsc:256k"],
+            &["lz4:b64k"],
+            &["zstd:1"],
+            &["aes-256/ctr:h1:n1:r0:k000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:i000102030405060708090a0b0c0d0e0f"],
+            &["lz4:b64k", "aes-256/cfb:h1:n1:r0:k000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:i000102030405060708090a0b0c0d0e0f"],
+        ];
+        for raw_chain in chains {
+            let chain: Vec<String> = raw_chain.iter().map(|s| (*s).to_string()).collect();
+            let expected = compress_chain(&chain, &data).expect("mem compress");
+            let mut streamed = Vec::new();
+            let mut src = std::io::Cursor::new(&data);
+            compress_chain_stream(&chain, &mut src, &mut streamed, 512 * 1024)
+                .expect("stream compress");
+            assert_eq!(streamed, expected, "compress mismatch for {chain:?}");
+
+            if chain.iter().any(|m| m == "fake" || m == "crc") {
+                assert!(streamed.is_empty());
+                continue;
+            }
+            let mut decoded = Vec::new();
+            let mut csrc = std::io::Cursor::new(&streamed);
+            decompress_chain_stream(
+                &chain,
+                &mut csrc,
+                &mut decoded,
+                streamed.len() as u64,
+                data.len() as u64,
+                512 * 1024,
+            )
+            .expect("stream decompress");
+            assert_eq!(decoded, data, "roundtrip mismatch for {chain:?}");
+        }
+    }
+
+    #[test]
+    fn streaming_rep_exe_delta_4x4_lzma_has_no_eof_race() {
+        let chain: Vec<String> = ["rep:64kb", "exe", "delta", "4x4:b64kb:lzma:64kb"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let payloads = [
+            (0..47u32).map(|i| (i.wrapping_mul(11) ^ 0x5a) as u8).collect::<Vec<u8>>(),
+            (0..4096u32).map(|i| ((i / 3).wrapping_mul(29) ^ (i % 83)) as u8).collect::<Vec<u8>>(),
+        ];
+        for payload in &payloads {
+            let packed = compress_chain(&chain, payload).expect("compress");
+            for iter in 0..40 {
+                let mut decoded = Vec::new();
+                let mut src = std::io::Cursor::new(&packed);
+                decompress_chain_stream(
+                    &chain,
+                    &mut src,
+                    &mut decoded,
+                    packed.len() as u64,
+                    payload.len() as u64,
+                    512 * 1024,
+                )
+                .unwrap_or_else(|e| panic!("iter {iter} len {}: {e}", payload.len()));
+                assert_eq!(decoded, *payload, "iter {iter} len {}", payload.len());
+            }
+        }
     }
 }
 

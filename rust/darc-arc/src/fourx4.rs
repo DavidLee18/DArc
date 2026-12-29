@@ -293,6 +293,192 @@ where
     Ok(out.into_bytes())
 }
 
+/// Streaming variant of [`encode`]: reads and compresses at most `batch_size`
+/// chunks at a time, bounded by `cache_budget`.
+pub fn encode_stream<R, W, F, E>(
+    params: &FourX4Params,
+    reader: &mut R,
+    writer: &mut W,
+    cache_budget: usize,
+    compress_one: F,
+) -> Result<(), Error<E>>
+where
+    R: std::io::Read + ?Sized,
+    W: std::io::Write + ?Sized,
+    F: Fn(&Method, &[u8]) -> Result<Vec<u8>, E> + Sync,
+    E: Send,
+{
+    writer
+        .write_all(&VERSION.to_le_bytes())
+        .map_err(|e| Error::Io(e.to_string()))?;
+    let cs = chunk_size(params) as usize;
+    let threads = if params.num_threads > 0 {
+        params.num_threads as usize
+    } else {
+        rayon::current_num_threads().max(1)
+    };
+    let batch_size = threads.min((cache_budget / cs).max(1));
+
+    loop {
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let mut buf = vec![0u8; cs];
+            let n = crate::pipe::read_full(reader, &mut buf)
+                .map_err(|e| Error::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            buf.truncate(n);
+            batch.push(buf);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let packed: Vec<(bool, Vec<u8>)> = batch
+            .par_iter()
+            .map(|chunk| match compress_one(&params.inner, chunk) {
+                Ok(out) if out.len() < chunk.len() => (false, out),
+                Ok(_) => (true, chunk.to_vec()),
+                Err(_) => (true, chunk.to_vec()),
+            })
+            .collect();
+        for (i, (raw, payload)) in packed.iter().enumerate() {
+            let orig = batch[i].len();
+            let orig_field = if *raw { (-1i32) as u32 } else { orig as u32 };
+            writer
+                .write_all(&orig_field.to_le_bytes())
+                .map_err(|e| Error::Io(e.to_string()))?;
+            writer
+                .write_all(&(payload.len() as u32).to_le_bytes())
+                .map_err(|e| Error::Io(e.to_string()))?;
+            writer
+                .write_all(payload)
+                .map_err(|e| Error::Io(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Streaming variant of [`decode`]: reads and decodes at most `batch_size`
+/// chunks at a time, bounded by `cache_budget`.
+pub fn decode_stream<R, W, F, E>(
+    params: &FourX4Params,
+    reader: &mut R,
+    writer: &mut W,
+    cache_budget: usize,
+    decode_one: F,
+) -> Result<(), Error<E>>
+where
+    R: std::io::Read + ?Sized,
+    W: std::io::Write + ?Sized,
+    F: Fn(&Method, &[u8], usize) -> Result<Vec<u8>, E> + Sync,
+    E: Send,
+{
+    let mut ver_buf = [0u8; 4];
+    let ver_read = crate::pipe::read_full(reader, &mut ver_buf)
+        .map_err(|e| Error::Io(e.to_string()))?;
+    if ver_read < 4 {
+        return Err(Error::Framing(bytestream::Error::Truncated {
+            at: 0,
+            want: 4,
+            have: ver_read,
+        }));
+    }
+    let version = u32::from_le_bytes(ver_buf);
+    if version != VERSION {
+        return Err(Error::Framing(bytestream::Error::ImplausibleLength {
+            at: 0,
+            len: u64::from(version),
+            remaining: 0,
+        }));
+    }
+    let cs = chunk_size(params) as usize;
+    let threads = if params.num_threads > 0 {
+        params.num_threads as usize
+    } else {
+        rayon::current_num_threads().max(1)
+    };
+    let batch_size = threads.min((cache_budget / cs).max(1));
+
+    let mut pos = 4usize;
+    let mut eof = false;
+    while !eof {
+        let mut batch: Vec<(Option<usize>, Vec<u8>)> = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let mut hdr = [0u8; HEADER_SIZE];
+            let got = crate::pipe::read_full(reader, &mut hdr)
+                .map_err(|e| Error::Io(e.to_string()))?;
+            if got == 0 {
+                eof = true;
+                break;
+            }
+            if got < HEADER_SIZE {
+                return Err(Error::Framing(bytestream::Error::Truncated {
+                    at: pos,
+                    want: HEADER_SIZE,
+                    have: got,
+                }));
+            }
+            pos = pos.saturating_add(HEADER_SIZE);
+            let orig = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let comp = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if comp < 0 {
+                return Err(Error::Framing(bytestream::Error::ImplausibleLength {
+                    at: pos,
+                    len: comp as u32 as u64,
+                    remaining: 0,
+                }));
+            }
+            let comp_size = comp as usize;
+            let orig_size = match orig {
+                -1 => None,
+                n if n < 0 => {
+                    return Err(Error::Framing(bytestream::Error::ImplausibleLength {
+                        at: pos,
+                        len: n as u32 as u64,
+                        remaining: 0,
+                    }))
+                }
+                n => Some(n as usize),
+            };
+            let mut payload = vec![0u8; comp_size];
+            let read_n = crate::pipe::read_full(reader, &mut payload)
+                .map_err(|e| Error::Io(e.to_string()))?;
+            if read_n < comp_size {
+                return Err(Error::Framing(bytestream::Error::Truncated {
+                    at: pos,
+                    want: comp_size,
+                    have: read_n,
+                }));
+            }
+            pos = pos.saturating_add(comp_size);
+            batch.push((orig_size, payload));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let decoded: Vec<Result<Vec<u8>, Error<E>>> = batch
+            .par_iter()
+            .map(|(orig_size, payload)| match orig_size {
+                None => Ok(payload.clone()),
+                Some(orig) => {
+                    let out = decode_one(&params.inner, payload, *orig).map_err(Error::Inner)?;
+                    if out.len() != *orig {
+                        return Err(Error::ChunkSize { expected: *orig, got: out.len() });
+                    }
+                    Ok(out)
+                }
+            })
+            .collect();
+        for chunk in decoded {
+            writer
+                .write_all(&chunk?)
+                .map_err(|e| Error::Io(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// `do_compress`'s block-size choice (`C_4x4.cpp:376`).
 fn chunk_size(params: &FourX4Params) -> u32 {
     let mut bs = params.block_size;
@@ -312,6 +498,8 @@ pub enum Error<E> {
     ChunkSize { expected: usize, got: usize },
     /// The inner method failed.
     Inner(E),
+    /// An underlying `Read` or `Write` failed.
+    Io(String),
 }
 
 #[cfg(test)]
@@ -521,5 +709,78 @@ mod tests {
     fn the_default_inner_method_is_tor_3() {
         let p = parse(&[]).expect("parses");
         assert_eq!(p.inner_name, "tor:3");
+    }
+
+    #[test]
+    fn encode_stream_and_decode_stream_match_in_memory_across_batch_sizes() {
+        let p = FourX4Params {
+            block_size: 64 * 1024,
+            num_threads: 4,
+            inner_name: "storing".to_string(),
+            inner: Box::new(Method::Storing),
+        };
+        let data: Vec<u8> = (0..(64 * 1024 * 3 + 12345))
+            .map(|i| (i as u32).wrapping_mul(2654435761).rotate_left(7) as u8)
+            .collect();
+        // Alternating shrink vs raw-fallback chunks.
+        let expected = super::encode(&p, &data, |_, chunk| -> Result<Vec<u8>, ()> {
+            if chunk[0] & 1 == 0 {
+                Ok(chunk[..chunk.len() / 2].to_vec())
+            } else {
+                Ok(chunk.to_vec())
+            }
+        })
+        .expect("in-memory enc");
+
+        for budget in [1usize, 64 * 1024, 4 * 64 * 1024] {
+            let mut r = std::io::Cursor::new(&data);
+            let mut streamed = Vec::new();
+            encode_stream(&p, &mut r, &mut streamed, budget, |_, chunk| -> Result<Vec<u8>, ()> {
+                if chunk[0] & 1 == 0 {
+                    Ok(chunk[..chunk.len() / 2].to_vec())
+                } else {
+                    Ok(chunk.to_vec())
+                }
+            })
+            .expect("stream enc");
+            assert_eq!(streamed, expected, "budget={budget} encode mismatch");
+
+            let mut dr = std::io::Cursor::new(&streamed);
+            let mut decoded = Vec::new();
+            decode_stream(&p, &mut dr, &mut decoded, budget, |_, payload, orig| -> Result<Vec<u8>, ()> {
+                let mut out = payload.to_vec();
+                out.resize(orig, 0);
+                Ok(out)
+            })
+            .expect("stream dec");
+            let expected_dec = decode(&p, &expected, |_, payload, orig| -> Result<Vec<u8>, ()> {
+                let mut out = payload.to_vec();
+                out.resize(orig, 0);
+                Ok(out)
+            })
+            .expect("in-memory dec");
+            assert_eq!(decoded, expected_dec, "budget={budget} decode mismatch");
+        }
+
+        // Empty input produces the exact 4-byte version header.
+        let mut empty_out = Vec::new();
+        encode_stream(&p, &mut std::io::empty(), &mut empty_out, 64 * 1024, |_, c| -> Result<Vec<u8>, ()> {
+            Ok(c.to_vec())
+        })
+        .expect("empty enc");
+        assert_eq!(empty_out.len(), 4);
+        let mut empty_dec = Vec::new();
+        decode_stream(&p, &mut std::io::Cursor::new(&empty_out), &mut empty_dec, 64 * 1024, |_, c, _| -> Result<Vec<u8>, ()> {
+            Ok(c.to_vec())
+        })
+        .expect("empty dec");
+        assert!(empty_dec.is_empty());
+
+        // Truncated header is refused.
+        let err = decode_stream(&p, &mut std::io::Cursor::new(&[0u8, 0]), &mut empty_dec, 64 * 1024, |_, c, _| -> Result<Vec<u8>, ()> {
+            Ok(c.to_vec())
+        })
+        .expect_err("truncated version");
+        assert!(matches!(err, Error::Framing(bytestream::Error::Truncated { .. })));
     }
 }

@@ -70,6 +70,26 @@ pub fn decompress(method: &str, src: &[u8]) -> Result<Vec<u8>, String> {
     run(method, &ext.unpackcmd, src)
 }
 
+/// Stream `reader` through `packcmd` into `writer` via temporary files.
+pub fn compress_stream(
+    method: &str,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let ext = lookup(method).ok_or_else(|| format!("{method}: no external compressor"))?;
+    run_stream(method, &ext.packcmd, reader, writer)
+}
+
+/// Stream `reader` through `unpackcmd` into `writer` via temporary files.
+pub fn decompress_stream(
+    method: &str,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let ext = lookup(method).ok_or_else(|| format!("{method}: no external compressor"))?;
+    run_stream(method, &ext.unpackcmd, reader, writer)
+}
+
 /// Spill to a file, run the command, read the result.
 ///
 /// Errors are returned rather than ignored at every step. A failed external
@@ -93,6 +113,36 @@ fn run(method: &str, cmd: &str, src: &[u8]) -> Result<Vec<u8>, String> {
     // the job, whatever it printed.
     std::fs::read(&outfile)
         .map_err(|e| format!("{method}: `{line}` wrote no output to {}: {e}", outfile.display()))
+}
+
+fn run_stream(
+    method: &str,
+    cmd: &str,
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err(format!("{method}: the command for this direction is empty"));
+    }
+    let dir = TempDir::new(method)?;
+    let infile = dir.path.join("in");
+    let outfile = dir.path.join("out");
+    {
+        let mut inf = std::fs::File::create(&infile)
+            .map_err(|e| format!("{method}: creating {}: {e}", infile.display()))?;
+        std::io::copy(reader, &mut inf)
+            .map_err(|e| format!("{method}: writing {}: {e}", infile.display()))?;
+    }
+    let line = substitute(cmd, &infile, &outfile);
+    let status = spawn(&line).map_err(|e| format!("{method}: running `{line}`: {e}"))?;
+    if !status.success() {
+        return Err(format!("{method}: `{line}` exited with {status}"));
+    }
+    let mut outf = std::fs::File::open(&outfile)
+        .map_err(|e| format!("{method}: `{line}` wrote no output to {}: {e}", outfile.display()))?;
+    std::io::copy(&mut outf, writer)
+        .map_err(|e| format!("{method}: reading {}: {e}", outfile.display()))?;
+    Ok(())
 }
 
 /// `$in` and `$out`, quoted, so a temp path containing a space survives the

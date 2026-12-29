@@ -180,9 +180,77 @@ pub fn footer_block(
     o.into_bytes()
 }
 
+/// Buffered read/write/seek wrapper around a file so streaming writes batch
+/// syscalls while recovery records can flush, seek to 0, read back, and append.
+pub struct BufRwFile {
+    file: std::fs::File,
+    buf: Vec<u8>,
+}
+
+impl BufRwFile {
+    const CAP: usize = 256 * 1024;
+
+    pub fn new(file: std::fs::File) -> Self {
+        BufRwFile { file, buf: Vec::with_capacity(Self::CAP) }
+    }
+
+    pub fn into_inner(mut self) -> std::io::Result<std::fs::File> {
+        use std::io::Write;
+        self.flush()?;
+        Ok(self.file)
+    }
+
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for BufRwFile {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() >= Self::CAP {
+            self.flush_buf()?;
+            return self.file.write(data);
+        }
+        if self.buf.len().saturating_add(data.len()) > Self::CAP {
+            self.flush_buf()?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()?;
+        self.file.flush()
+    }
+}
+
+impl std::io::Read for BufRwFile {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        self.flush_buf()?;
+        self.file.read(dst)
+    }
+}
+
+impl std::io::Seek for BufRwFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.flush_buf()?;
+        self.file.seek(pos)
+    }
+}
+
 /// Accumulates an archive, tracking each block's position as it goes.
-pub struct Writer {
-    out: Vec<u8>,
+///
+/// Defaults to an in-memory `Cursor<Vec<u8>>` for unit tests and small callers;
+/// CLI archive creation streams directly into a [`BufRwFile`] via
+/// [`Writer::with_encryption_to`].
+pub struct Writer<W = std::io::Cursor<Vec<u8>>> {
+    out: W,
+    bytes_written: u64,
     /// Service blocks, in the order the footer must list them.
     service: Vec<ArchiveBlock>,
     /// The canonical `-ae` chain, e.g. `["aes-256/ctr:n1000:r0"]`. Only
@@ -202,39 +270,15 @@ pub struct Writer {
     has_sfx: bool,
 }
 
-impl Default for Writer {
+impl Default for Writer<std::io::Cursor<Vec<u8>>> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Writer {
+impl Writer<std::io::Cursor<Vec<u8>>> {
     pub fn new() -> Self {
-        Writer {
-            out: Vec::new(),
-            service: Vec::new(),
-            encryption_algorithm: Vec::new(),
-            data_password: Vec::new(),
-            headers_password: Vec::new(),
-            dir: Self::dir_compressor(),
-            autorun: String::new(),
-            has_sfx: false,
-        }
-    }
-
-    /// Record the command an SFX module should run after extracting itself.
-    ///
-    /// Storing it is all this does. Nothing in `darc` ever executes it, and the
-    /// one program that does — `unarc`, acting as its own SFX stub — asks first.
-    pub fn set_autorun(&mut self, command: &str) {
-        self.autorun = command.to_string();
-    }
-
-    /// Was an SFX module prepended? An autorun command in an archive with no
-    /// stub is inert, and a silently inert option is what this project refuses
-    /// everywhere else.
-    pub fn has_sfx(&self) -> bool {
-        self.has_sfx
+        Self::with_encryption_to(std::io::Cursor::new(Vec::new()), Vec::new(), Vec::new(), Vec::new())
     }
 
     /// A writer that encrypts. `algorithm` is the canonical `-ae` chain, and
@@ -245,26 +289,242 @@ impl Writer {
         data_password: Vec<u8>,
         headers_password: Vec<u8>,
     ) -> Self {
-        Writer {
-            encryption_algorithm: algorithm,
+        Self::with_encryption_to(
+            std::io::Cursor::new(Vec::new()),
+            algorithm,
             data_password,
             headers_password,
-            ..Writer::new()
+        )
+    }
+
+    /// Prepend an SFX module — `writeSFX` (`ArcCreate.hs:323`).
+    ///
+    /// Must be called before [`write_header`](Self::write_header): the stub
+    /// goes at offset 0 and everything else after it. Block positions are
+    /// absolute, so they all shift — but the footer stores them RELATIVE to
+    /// itself (`arcpos - blPos`), so the encoded values are unchanged and only
+    /// `ftSFXSize`, which a reader derives from the first block's position,
+    /// differs.
+    pub fn write_sfx(&mut self, module: &[u8]) {
+        assert!(self.bytes_written == 0, "the SFX module must go before everything else");
+        // An empty module is `-sfx--` copying a stub the input archive did not
+        // have, which leaves a plain archive rather than an SFX one.
+        self.has_sfx = self.has_sfx || !module.is_empty();
+        self.out.get_mut().extend_from_slice(module);
+        self.bytes_written = self.bytes_written.saturating_add(module.len() as u64);
+    }
+
+    /// The archive signature. Stored, not compressed -- it is the eight bytes a
+    /// reader identifies the file by.
+    pub fn write_header(&mut self) {
+        let body = header_block();
+        self.service_block(BlockType::Header, &body, no_compression());
+    }
+
+    /// A data block: bytes only, no descriptor. Returns the block record the
+    /// directory will describe it with.
+    pub fn write_data(
+        &mut self,
+        body: &[u8],
+        compressor: Vec<String>,
+        files: usize,
+    ) -> Result<ArchiveBlock, crate::decompress::Error> {
+        let real = compressor.clone();
+        self.write_compressed_data(body, compressor, real, files)
+    }
+
+    /// A data block whose bytes are COMPRESSED with `compressor`.
+    pub fn write_compressed_data(
+        &mut self,
+        body: &[u8],
+        compressor: Vec<String>,
+        real_compressor: Vec<String>,
+        files: usize,
+    ) -> Result<ArchiveBlock, crate::decompress::Error> {
+        let (real_suffix, stored_suffix) = self
+            .encryption_for(BlockType::Data)
+            .map_err(|e| crate::decompress::Error::BadMethod(e.to_string()))?;
+        let mut real = real_compressor;
+        real.extend(real_suffix);
+        let mut compressor = compressor;
+        compressor.extend(stored_suffix);
+        let packed = crate::decompress::compress_chain(&real, body)?;
+        let pos = self.pos();
+        self.out.get_mut().extend_from_slice(&packed);
+        self.bytes_written = self.bytes_written.saturating_add(packed.len() as u64);
+        Ok(ArchiveBlock {
+            block_type: BlockType::Data,
+            compressor,
+            pos,
+            orig_size: body.len() as u64,
+            comp_size: packed.len() as u64,
+            crc: 0,
+            files: Some(files),
+        })
+    }
+
+    /// A data block copied VERBATIM from an input archive — `CopySolidBlock`
+    /// (`ArcvProcessRead.hs:137`).
+    pub fn write_copied_data(
+        &mut self,
+        packed: &[u8],
+        orig_size: u64,
+        compressor: Vec<String>,
+        files: usize,
+    ) -> ArchiveBlock {
+        let pos = self.pos();
+        self.out.get_mut().extend_from_slice(packed);
+        self.bytes_written = self.bytes_written.saturating_add(packed.len() as u64);
+        ArchiveBlock {
+            block_type: BlockType::Data,
+            compressor,
+            pos,
+            orig_size,
+            comp_size: packed.len() as u64,
+            crc: 0,
+            files: Some(files),
         }
     }
 
-    /// Which password a block type is encrypted with
-    /// (`ArcvProcessCompress.hs:83`).
-    ///
-    /// The header block is NOT encrypted even under `-hp`: it is the eight
-    /// bytes a reader identifies the file by, and its arm of the case is `""`.
-    /// Measured on a reference archive written with `-hp`, whose header block
-    /// still reads `["storing"]`.
-    /// The three `Unknown` tags have no arm: the Haskell's case ends in
-    /// `error$ "Unexpected block type "++…` rather than a catch-all, and
-    /// defaulting them to "no password" would write an unencrypted block into
-    /// an archive the user asked to encrypt. This writer never produces one, so
-    /// the case is unreachable rather than merely unhandled.
+    /// The directory block, describing `blocks`.
+    pub fn write_directory(&mut self, blocks: &[ArchiveBlock], entries: &[Entry]) {
+        let body = directory_block(self.pos(), blocks, entries);
+        self.service_block(BlockType::Dir, &body, self.dirc());
+    }
+
+    /// `--nodir`: everything written so far and nothing more.
+    pub fn into_data_only(self) -> Vec<u8> {
+        self.out.into_inner()
+    }
+
+    pub fn finish(mut self, comment: &str, recovery: &str, locked: bool) -> Vec<u8> {
+        let blocks = self.service.clone();
+        let body = footer_block(self.pos(), &blocks, locked, comment, recovery, &self.autorun);
+        self.service_block(BlockType::Footer, &body, self.dirc());
+        self.out.into_inner()
+    }
+
+    /// As [`finish`](Self::finish), but adding recovery records.
+    pub fn finish_with_recovery(
+        mut self,
+        comment: &str,
+        recovery: &str,
+        locked: bool,
+        mem_limit: u64,
+    ) -> Option<Vec<u8>> {
+        let blocks = self.service.clone();
+        let body = footer_block(self.pos(), &blocks, locked, comment, "", &self.autorun);
+        self.service_block(BlockType::Footer, &body, self.dirc());
+
+        let rr_pos = self.pos();
+        let g = crate::recovery::geometry(recovery, rr_pos, mem_limit)?;
+
+        let protected = self.out.get_ref().clone();
+        let sectors_len = g.rec_sectors * g.sector_size;
+        let bodies = crate::recovery::build(&g, &protected, 0);
+        let r0 = crate::recovery::block(rr_pos, &bodies.sectors);
+        assert_eq!(bodies.sectors.len() as u64, sectors_len);
+        self.out.get_mut().extend_from_slice(&bodies.sectors);
+        let d0 = descriptor(&r0);
+        self.out.get_mut().extend_from_slice(&d0);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(bodies.sectors.len() as u64)
+            .saturating_add(d0.len() as u64);
+
+        let crcs_pos = self.pos();
+        let bodies = crate::recovery::build(&g, &protected, crcs_pos);
+        let r1 = crate::recovery::block(crcs_pos, &bodies.crcs);
+        self.out.get_mut().extend_from_slice(&bodies.crcs);
+        let d1 = descriptor(&r1);
+        self.out.get_mut().extend_from_slice(&d1);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(bodies.crcs.len() as u64)
+            .saturating_add(d1.len() as u64);
+
+        let mut blocks = blocks;
+        blocks.push(r0);
+        blocks.push(r1);
+        let body = footer_block(self.pos(), &blocks, locked, comment, recovery, &self.autorun);
+        self.service_block(BlockType::Footer, &body, self.dirc());
+        Some(self.out.into_inner())
+    }
+
+    fn service_block(&mut self, block_type: BlockType, body: &[u8], compressor: Vec<String>) {
+        let (real_suffix, stored_suffix) = match self.encryption_for(block_type) {
+            Ok(pair) => pair,
+            Err(e) => panic!("cannot encrypt a {block_type:?} block: {e}"),
+        };
+        let mut real = compressor.clone();
+        real.extend(real_suffix);
+        let mut compressor = compressor;
+        compressor.extend(stored_suffix);
+        let packed = match crate::decompress::compress_chain(&real, body) {
+            Ok(p) => p,
+            Err(e) => panic!("cannot compress a {block_type:?} block with {compressor:?}: {e}"),
+        };
+        let pos = self.pos();
+        self.out.get_mut().extend_from_slice(&packed);
+        let block = ArchiveBlock {
+            block_type,
+            compressor,
+            pos,
+            orig_size: body.len() as u64,
+            comp_size: packed.len() as u64,
+            crc: crc::calc(body),
+            files: None,
+        };
+        let descr = descriptor(&block);
+        self.out.get_mut().extend_from_slice(&descr);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(packed.len() as u64)
+            .saturating_add(descr.len() as u64);
+        self.service.push(block);
+    }
+
+    /// `aDEFAULT_DIR_COMPRESSION = "lzma:bt4:1m"` (`Options.hs:376`).
+    pub fn dir_compressor() -> Vec<String> {
+        default_dir_compressor()
+    }
+}
+
+fn default_dir_compressor() -> Vec<String> {
+    vec!["lzma:1mb:mf=BT4".to_string()]
+}
+
+impl<W> Writer<W> {
+    /// Construct a streaming writer targeting `out`.
+    pub fn with_encryption_to(
+        out: W,
+        algorithm: Vec<String>,
+        data_password: Vec<u8>,
+        headers_password: Vec<u8>,
+    ) -> Self {
+        Writer {
+            out,
+            bytes_written: 0,
+            service: Vec::new(),
+            encryption_algorithm: algorithm,
+            data_password,
+            headers_password,
+            dir: default_dir_compressor(),
+            autorun: String::new(),
+            has_sfx: false,
+        }
+    }
+
+    /// Record the command an SFX module should run after extracting itself.
+    pub fn set_autorun(&mut self, command: &str) {
+        self.autorun = command.to_string();
+    }
+
+    /// Was an SFX module prepended?
+    pub fn has_sfx(&self) -> bool {
+        self.has_sfx
+    }
+
     fn password_for(&self, block_type: BlockType) -> Option<&[u8]> {
         match block_type {
             BlockType::Data => Some(&self.data_password),
@@ -274,11 +534,6 @@ impl Writer {
         }
     }
 
-    /// `generateEncryption` for one block: the chain that drives the cipher and
-    /// the chain the archive stores, both freshly salted.
-    ///
-    /// Returns two empty suffixes when this block type takes no password, so a
-    /// caller can append unconditionally.
     fn encryption_for(
         &self,
         block_type: BlockType,
@@ -298,18 +553,69 @@ impl Writer {
     }
 
     pub fn pos(&self) -> u64 {
-        self.out.len() as u64
+        self.bytes_written
     }
 
-    /// Append a service block and its descriptor, and record it for the footer.
-    ///
-    /// The descriptor records the CRC of the block's **unpacked** bytes, and its
-    /// packed size separately -- which is how a reader knows how much to read
-    /// before it can check anything.
-    fn service_block(&mut self, block_type: BlockType, body: &[u8], compressor: Vec<String>) {
-        // Two chains: the one that runs, carrying the key, and the one that is
-        // written down, carrying the salt instead. Storing the wrong one would
-        // put the key in the archive.
+    /// Use a different chain for the directory and footer blocks.
+    pub fn set_dir_compressor(&mut self, chain: Vec<String>) {
+        self.dir = chain;
+    }
+
+    fn dirc(&self) -> Vec<String> {
+        self.dir.clone()
+    }
+
+    /// How long the archive will be once the footer is on it.
+    pub fn projected_len(&self, comment: &str, locked: bool) -> u64 {
+        let blocks = self.service.clone();
+        let body = footer_block(self.pos(), &blocks, locked, comment, "", &self.autorun);
+        let packed = crate::decompress::compress_chain(&self.dirc(), &body)
+            .map(|p| p.len())
+            .unwrap_or(0) as u64;
+        let block = ArchiveBlock {
+            block_type: BlockType::Footer,
+            compressor: self.dirc(),
+            pos: self.pos(),
+            orig_size: body.len() as u64,
+            comp_size: packed,
+            crc: crc::calc(&body),
+            files: None,
+        };
+        let descr = descriptor(&block).len() as u64;
+        self.pos() + packed + descr
+    }
+}
+
+struct CountingWriter<'a, W: ?Sized> {
+    inner: &'a mut W,
+    count: u64,
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count = self.count.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write + Send> Writer<W> {
+    fn write_all_counted(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(bytes)?;
+        self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+        Ok(())
+    }
+
+    fn service_block_stream(
+        &mut self,
+        block_type: BlockType,
+        body: &[u8],
+        compressor: Vec<String>,
+    ) -> std::io::Result<()> {
         let (real_suffix, stored_suffix) = match self.encryption_for(block_type) {
             Ok(pair) => pair,
             Err(e) => panic!("cannot encrypt a {block_type:?} block: {e}"),
@@ -320,13 +626,10 @@ impl Writer {
         compressor.extend(stored_suffix);
         let packed = match crate::decompress::compress_chain(&real, body) {
             Ok(p) => p,
-            // A service block that cannot be compressed is a bug in the method
-            // string, not a condition to recover from silently: storing it
-            // instead would write an archive whose descriptor lies.
             Err(e) => panic!("cannot compress a {block_type:?} block with {compressor:?}: {e}"),
         };
         let pos = self.pos();
-        self.out.extend_from_slice(&packed);
+        self.write_all_counted(&packed)?;
         let block = ArchiveBlock {
             block_type,
             compressor,
@@ -336,275 +639,198 @@ impl Writer {
             crc: crc::calc(body),
             files: None,
         };
-        self.out.extend_from_slice(&descriptor(&block));
+        self.write_all_counted(&descriptor(&block))?;
         self.service.push(block);
+        Ok(())
     }
 
-    /// `aDEFAULT_DIR_COMPRESSION = "lzma:bt4:1m"` (`Options.hs:376`), as the
-    /// canonical string an archive carries.
-    ///
-    /// Directory and footer blocks are LZMA-compressed even in a `-m0` archive:
-    /// `-m` and `-dm` are separate options and `-m0` does not touch the latter.
-    pub fn dir_compressor() -> Vec<String> {
-        vec!["lzma:1mb:mf=BT4".to_string()]
+    /// Stream an SFX stub from `reader` before the archive header.
+    pub fn write_sfx_from_reader(&mut self, reader: &mut dyn std::io::Read) -> std::io::Result<()> {
+        assert!(self.bytes_written == 0, "the SFX module must go before everything else");
+        let n = std::io::copy(reader, &mut self.out)?;
+        self.has_sfx = self.has_sfx || n > 0;
+        self.bytes_written = self.bytes_written.saturating_add(n);
+        Ok(())
     }
 
-    /// Use a different chain for the directory and footer blocks.
-    ///
-    /// `-dm`, and the `"0"` that three of the `-s` presets carry:
-    /// `defaultDirCompressor = thd3 grouping ||| aDEFAULT_DIR_COMPRESSION`
-    /// (`Cmdline.hs:117`), so `--solid=zip` stores the directory rather than
-    /// compressing it. That is archive-visible and was worth ~450 bytes on a
-    /// sixteen-file corpus.
-    pub fn set_dir_compressor(&mut self, chain: Vec<String>) {
-        self.dir = chain;
-    }
-
-    /// The chain in force for directory and footer blocks.
-    fn dirc(&self) -> Vec<String> {
-        self.dir.clone()
-    }
-
-    /// Prepend an SFX module — `writeSFX` (`ArcCreate.hs:323`).
-    ///
-    /// Must be called before [`write_header`](Self::write_header): the stub
-    /// goes at offset 0 and everything else after it. Block positions are
-    /// absolute, so they all shift — but the footer stores them RELATIVE to
-    /// itself (`arcpos - blPos`), so the encoded values are unchanged and only
-    /// `ftSFXSize`, which a reader derives from the first block's position,
-    /// differs.
-    pub fn write_sfx(&mut self, module: &[u8]) {
-        assert!(self.out.is_empty(), "the SFX module must go before everything else");
-        // An empty module is `-sfx--` copying a stub the input archive did not
-        // have, which leaves a plain archive rather than an SFX one.
+    /// Record an in-memory SFX stub (such as `old_sfx`) at offset 0.
+    pub fn write_sfx_bytes(&mut self, module: &[u8]) -> std::io::Result<()> {
+        assert!(self.bytes_written == 0, "the SFX module must go before everything else");
         self.has_sfx = self.has_sfx || !module.is_empty();
-        self.out.extend_from_slice(module);
+        self.write_all_counted(module)
     }
 
-    /// The archive signature. Stored, not compressed -- it is the eight bytes a
-    /// reader identifies the file by.
-    pub fn write_header(&mut self) {
+    /// Write the archive header block to the underlying stream.
+    pub fn write_header_stream(&mut self) -> std::io::Result<()> {
         let body = header_block();
-        self.service_block(BlockType::Header, &body, no_compression());
+        self.service_block_stream(BlockType::Header, &body, no_compression())
     }
 
-    /// A data block: bytes only, no descriptor. Returns the block record the
-    /// directory will describe it with.
-    ///
-    /// Fallible only because of encryption. The directories block is written
-    /// through here with `no_compression()`, and under `-p` it still gets an
-    /// encryption method appended — measured on a reference archive, whose
-    /// empty directories block reads `storing+aes-256/ctr:…` with a salt of its
-    /// own. Writing its bytes out raw would leave the block unencrypted while
-    /// claiming otherwise.
-    pub fn write_data(
+    /// Write an empty directories block (still encrypted if `-p` is active).
+    pub fn write_data_stream_bytes(
         &mut self,
         body: &[u8],
         compressor: Vec<String>,
         files: usize,
+        cache_budget: usize,
     ) -> Result<ArchiveBlock, crate::decompress::Error> {
-        // The two chains are the same here, which is what the reference does
-        // for every block that is not a DATA_BLOCK: `writeControlBlock` passes
-        // its compressor twice (`ArcvProcessRead.hs:273`).
         let real = compressor.clone();
-        self.write_compressed_data(body, compressor, real, files)
+        let mut cursor = std::io::Cursor::new(body);
+        self.write_compressed_stream(
+            &mut cursor,
+            body.len() as u64,
+            compressor,
+            real,
+            files,
+            cache_budget,
+        )
     }
 
-    /// A data block whose bytes are COMPRESSED with `compressor`.
-    ///
-    /// `orig_size` is the unpacked length and `comp_size` the packed one; the
-    /// directory stores both, which is how a reader knows what to allocate.
-    pub fn write_compressed_data(
+    /// Stream a data block from `reader` through `real_compressor` straight to
+    /// the output sink.
+    pub fn write_compressed_stream(
         &mut self,
-        body: &[u8],
+        reader: &mut (dyn std::io::Read + Send),
+        orig_size: u64,
         compressor: Vec<String>,
         real_compressor: Vec<String>,
         files: usize,
+        cache_budget: usize,
     ) -> Result<ArchiveBlock, crate::decompress::Error> {
         let (real_suffix, stored_suffix) = self
             .encryption_for(BlockType::Data)
             .map_err(|e| crate::decompress::Error::BadMethod(e.to_string()))?;
-        // Two chains, and the split is the reference's: `compressor` is written
-        // into the block header, `real_compressor` is what compresses the bytes
-        // (`ArcvProcessRead.hs:134`). Encryption already worked this way for
-        // its own reason -- the stored form carries salt and check code, the
-        // real one carries the key -- so this is the same shape widened, not a
-        // new concept.
         let mut real = real_compressor;
         real.extend(real_suffix);
         let mut compressor = compressor;
         compressor.extend(stored_suffix);
-        let packed = crate::decompress::compress_chain(&real, body)?;
         let pos = self.pos();
-        self.out.extend_from_slice(&packed);
+        let mut counting = CountingWriter { inner: &mut self.out, count: 0 };
+        crate::decompress::compress_chain_stream(&real, reader, &mut counting, cache_budget)?;
+        let comp_size = counting.count;
+        self.bytes_written = self.bytes_written.saturating_add(comp_size);
         Ok(ArchiveBlock {
             block_type: BlockType::Data,
             compressor,
             pos,
-            orig_size: body.len() as u64,
-            comp_size: packed.len() as u64,
+            orig_size,
+            comp_size,
             crc: 0,
             files: Some(files),
         })
     }
 
-    /// A data block copied VERBATIM from an input archive — `CopySolidBlock`
-    /// (`ArcvProcessRead.hs:137`).
-    ///
-    /// `packed` is the input block's bytes exactly as they were stored, and
-    /// `compressor` is the chain that produced them. Neither is re-derived:
-    /// that is the whole point, and it is what makes `arc d` on a solid archive
-    /// cheap instead of a full repack.
-    ///
-    /// **No encryption is appended**, deliberately. The Haskell writes
-    /// `blCompressor = compressor .$(not just_copy &&& add_encryption_info)`
-    /// (`ArcvProcessCompress.hs:248`), so a copied block keeps whatever
-    /// encryption method it already carried — including none. A block copied
-    /// out of an unencrypted archive into one created with `-p` therefore stays
-    /// in the clear, and one copied out of an encrypted archive keeps its
-    /// ORIGINAL key. That is surprising enough to be worth knowing, and it is
-    /// the reference's behaviour; encrypting here would write blocks no other
-    /// build could read.
-    pub fn write_copied_data(
+    /// Copy an already-compressed data block verbatim from `reader`.
+    pub fn write_copied_stream(
         &mut self,
-        packed: &[u8],
+        reader: &mut dyn std::io::Read,
+        comp_size: u64,
         orig_size: u64,
         compressor: Vec<String>,
         files: usize,
-    ) -> ArchiveBlock {
+    ) -> std::io::Result<ArchiveBlock> {
         let pos = self.pos();
-        self.out.extend_from_slice(packed);
-        ArchiveBlock {
+        let mut limited = std::io::Read::take(reader, comp_size);
+        let copied = std::io::copy(&mut limited, &mut self.out)?;
+        if copied != comp_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "input archive is truncated while copying block",
+            ));
+        }
+        self.bytes_written = self.bytes_written.saturating_add(copied);
+        Ok(ArchiveBlock {
             block_type: BlockType::Data,
             compressor,
             pos,
             orig_size,
-            comp_size: packed.len() as u64,
+            comp_size: copied,
             crc: 0,
             files: Some(files),
-        }
+        })
     }
 
-    /// The directory block, describing `blocks`.
-    pub fn write_directory(&mut self, blocks: &[ArchiveBlock], entries: &[Entry]) {
+    /// Write the directory block to the underlying stream.
+    pub fn write_directory_stream(
+        &mut self,
+        blocks: &[ArchiveBlock],
+        entries: &[Entry],
+    ) -> std::io::Result<()> {
         let body = directory_block(self.pos(), blocks, entries);
-        self.service_block(BlockType::Dir, &body, self.dirc());
+        self.service_block_stream(BlockType::Dir, &body, self.dirc())
     }
 
-    /// The footer, and the finished archive.
-    /// `--nodir`: everything written so far and nothing more.
-    ///
-    /// `writeControlBlock` returns early under that option
-    /// (`ArcvProcessRead.hs:270`), so NO service block is written -- no header,
-    /// no directory, no footer. What is left is the data blocks' payloads
-    /// concatenated, which for `-m0` is literally the files' bytes. Such a
-    /// file is not an archive and nothing can list or extract it; that is what
-    /// the option asks for.
-    pub fn into_data_only(self) -> Vec<u8> {
-        self.out
+    /// Flush and return the underlying sink (`--nodir`).
+    pub fn into_inner_stream(mut self) -> std::io::Result<W> {
+        self.out.flush()?;
+        Ok(self.out)
     }
 
-    pub fn finish(mut self, comment: &str, recovery: &str, locked: bool) -> Vec<u8> {
+    /// Write the footer block, flush, and return the underlying sink.
+    pub fn finish_stream(
+        mut self,
+        comment: &str,
+        recovery: &str,
+        locked: bool,
+    ) -> std::io::Result<W> {
         let blocks = self.service.clone();
         let body = footer_block(self.pos(), &blocks, locked, comment, recovery, &self.autorun);
-        self.service_block(BlockType::Footer, &body, self.dirc());
-        self.out
+        self.service_block_stream(BlockType::Footer, &body, self.dirc())?;
+        self.out.flush()?;
+        Ok(self.out)
     }
+}
 
-    /// How long the archive will be once the footer is on it.
-    ///
-    /// `recommended_rr` picks the default amount of recovery info from the
-    /// archive's SIZE, and the size is not known until the footer is written —
-    /// but the footer records the recovery setting, so the two depend on each
-    /// other. The Haskell breaks the cycle by measuring at `rrPos`, after the
-    /// first footer; this reproduces that measurement without consuming the
-    /// writer.
-    pub fn projected_len(&self, comment: &str, locked: bool) -> u64 {
-        let blocks = self.service.clone();
-        let body = footer_block(self.pos(), &blocks, locked, comment, "", &self.autorun);
-        // The footer is compressed, so its length has to be produced, not
-        // estimated. Cheap: it is a few hundred bytes.
-        let packed = crate::decompress::compress_chain(&self.dirc(), &body)
-            .map(|p| p.len())
-            .unwrap_or(0) as u64;
-        let mut block = ArchiveBlock {
-            block_type: BlockType::Footer,
-            compressor: self.dirc(),
-            pos: self.pos(),
-            orig_size: body.len() as u64,
-            comp_size: packed,
-            crc: crc::calc(&body),
-            files: None,
-        };
-        // The descriptor's own length depends on the numbers inside it.
-        let descr = descriptor(&block).len() as u64;
-        block.pos = 0;
-        self.pos() + packed + descr
-    }
-
-    /// As [`finish`](Self::finish), but adding recovery records.
-    ///
-    /// The footer is written TWICE, which is `ArcvProcessRead.hs:93` and not an
-    /// oversight: the first closes the archive and is itself protected, then
-    /// the recovery blocks are appended, then a second footer lists them. A
-    /// reader finds the last one.
-    ///
-    /// `recovery` is the resolved `-rr` setting, already non-empty — the caller
-    /// decides whether any is wanted, because that decision needs the OLD
-    /// archive's setting.
-    pub fn finish_with_recovery(
+impl<W: std::io::Read + std::io::Write + std::io::Seek + Send> Writer<W> {
+    /// Streaming counterpart to `finish_with_recovery`: writes Footer #1,
+    /// flushes, seeks back to 0 to compute recovery sectors and CRCs in a
+    /// single pass, seeks back to `rr_pos`, and appends both recovery blocks
+    /// plus Footer #2 without copying the archive in RAM.
+    pub fn finish_stream_with_recovery(
         mut self,
         comment: &str,
         recovery: &str,
         locked: bool,
         mem_limit: u64,
-    ) -> Option<Vec<u8>> {
-        // Footer #1, inside the protected region. Its recovery field is EMPTY
-        // -- `write_footer_block (header_block:directory_blocks) ""`
-        // (ArcvProcessRead.hs:87) -- because at that point the archive has no
-        // recovery info; only the second footer records the setting. Writing
-        // the real string here makes this footer longer and shifts every byte
-        // after it.
+    ) -> std::io::Result<Option<W>> {
         let blocks = self.service.clone();
         let body = footer_block(self.pos(), &blocks, locked, comment, "", &self.autorun);
-        self.service_block(BlockType::Footer, &body, self.dirc());
+        self.service_block_stream(BlockType::Footer, &body, self.dirc())?;
+        self.out.flush()?;
 
-        // Everything written so far is what the recovery info protects.
         let rr_pos = self.pos();
-        let g = crate::recovery::geometry(recovery, rr_pos, mem_limit)?;
-
-        // The XOR block comes first and carries no header, so the CRC block's
-        // own start is where the recorded offset is measured from.
-        let protected = self.out.clone();
+        let g = match crate::recovery::geometry(recovery, rr_pos, mem_limit) {
+            Some(g) => g,
+            None => return Ok(None),
+        };
         let sectors_len = g.rec_sectors * g.sector_size;
-        // `writeControlBlock` writes the body then a descriptor, so the CRC
-        // block starts after the XOR block AND its descriptor. Build the XOR
-        // block first to learn that position.
-        let bodies = crate::recovery::build(&g, &protected, 0);
-        let r0 = crate::recovery::block(rr_pos, &bodies.sectors);
+
+        self.out.seek(std::io::SeekFrom::Start(0))?;
+        let bodies = crate::recovery::build_from_reader(&g, &mut self.out, rr_pos, |sectors| {
+            let r0 = crate::recovery::block(rr_pos, sectors);
+            rr_pos
+                .saturating_add(sectors.len() as u64)
+                .saturating_add(descriptor(&r0).len() as u64)
+        })?;
         assert_eq!(bodies.sectors.len() as u64, sectors_len);
-        self.out.extend_from_slice(&bodies.sectors);
-        self.out.extend_from_slice(&descriptor(&r0));
+
+        self.out.seek(std::io::SeekFrom::Start(rr_pos))?;
+        let r0 = crate::recovery::block(rr_pos, &bodies.sectors);
+        self.write_all_counted(&bodies.sectors)?;
+        self.write_all_counted(&descriptor(&r0))?;
 
         let crcs_pos = self.pos();
-        // Rebuild with the offset now known. Only the header differs, and it is
-        // cheaper to say so than to patch bytes inside a varint field.
-        let bodies = crate::recovery::build(&g, &protected, crcs_pos);
         let r1 = crate::recovery::block(crcs_pos, &bodies.crcs);
-        self.out.extend_from_slice(&bodies.crcs);
-        self.out.extend_from_slice(&descriptor(&r1));
+        self.write_all_counted(&bodies.crcs)?;
+        self.write_all_counted(&descriptor(&r1))?;
 
-        // Footer #2 lists `header_block : directory_blocks ++ recovery_blocks`
-        // (ArcvProcessRead.hs:95) -- built from the snapshot taken BEFORE the
-        // first footer, so the first footer is not in it. Using the writer's
-        // running list instead adds a sixth block the reference does not have,
-        // which is what a block-table comparison caught.
         let mut blocks = blocks;
         blocks.push(r0);
         blocks.push(r1);
         let body = footer_block(self.pos(), &blocks, locked, comment, recovery, &self.autorun);
-        self.service_block(BlockType::Footer, &body, self.dirc());
-        Some(self.out)
+        self.service_block_stream(BlockType::Footer, &body, self.dirc())?;
+        self.out.flush()?;
+        Ok(Some(self.out))
     }
 }
 
@@ -761,5 +987,82 @@ mod tests {
         let bytes = w.finish("a comment with Ünïcödé", "", false);
         let (_, footer) = archive::read_footer(&bytes, &Passwords::default()).expect("footer");
         assert_eq!(footer.comment, "a comment with Ünïcödé");
+    }
+
+    #[test]
+    fn streaming_writer_matches_in_memory_plain_and_with_recovery() {
+        let body: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(17) % 251) as u8).collect();
+        let entry = Entry {
+            stored_name: "payload.bin".to_string(),
+            size: body.len() as u64,
+            time: 1_700_000_000,
+            is_dir: false,
+            crc: crc::calc(&body),
+            block: 0,
+            pos_in_block: 0,
+        };
+        let comp = vec!["lz4:b64k".to_string()];
+
+        // Plain archive comparison.
+        let mut wm = Writer::new();
+        wm.write_header();
+        let bm = wm.write_compressed_data(&body, comp.clone(), comp.clone(), 1).expect("mem data");
+        wm.write_directory(&[bm], &[entry.clone()]);
+        let expected_plain = wm.finish("hi", "", false);
+
+        let plain_path =
+            std::env::temp_dir().join(format!("darc-writer-plain-{}.arc", std::process::id()));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&plain_path)
+            .expect("open temp");
+        let mut ws = Writer::with_encryption_to(BufRwFile::new(f), Vec::new(), Vec::new(), Vec::new());
+        ws.write_header_stream().expect("hdr");
+        let mut r = std::io::Cursor::new(&body);
+        let bs = ws
+            .write_compressed_stream(&mut r, body.len() as u64, comp.clone(), comp.clone(), 1, 512 * 1024)
+            .expect("stream data");
+        ws.write_directory_stream(&[bs], &[entry.clone()]).expect("dir");
+        drop(ws.finish_stream("hi", "", false).expect("finish"));
+        let got_plain = std::fs::read(&plain_path).expect("read back");
+        drop(std::fs::remove_file(&plain_path));
+        assert_eq!(got_plain, expected_plain);
+
+        // Recovery-record archive comparison.
+        let mut wmr = Writer::new();
+        wmr.write_header();
+        let bmr = wmr.write_compressed_data(&body, comp.clone(), comp.clone(), 1).expect("mem data");
+        wmr.write_directory(&[bmr], &[entry.clone()]);
+        let expected_rr = wmr
+            .finish_with_recovery("rr", "4%", false, 16 * 1024 * 1024)
+            .expect("mem rr");
+
+        let rr_path =
+            std::env::temp_dir().join(format!("darc-writer-rr-{}.arc", std::process::id()));
+        let f2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&rr_path)
+            .expect("open temp rr");
+        let mut wsr = Writer::with_encryption_to(BufRwFile::new(f2), Vec::new(), Vec::new(), Vec::new());
+        wsr.write_header_stream().expect("hdr");
+        let mut r2 = std::io::Cursor::new(&body);
+        let bsr = wsr
+            .write_compressed_stream(&mut r2, body.len() as u64, comp.clone(), comp, 1, 512 * 1024)
+            .expect("stream data");
+        wsr.write_directory_stream(&[bsr], &[entry]).expect("dir");
+        drop(
+            wsr.finish_stream_with_recovery("rr", "4%", false, 16 * 1024 * 1024)
+                .expect("io")
+                .expect("rr"),
+        );
+        let got_rr = std::fs::read(&rr_path).expect("read back rr");
+        drop(std::fs::remove_file(&rr_path));
+        assert_eq!(got_rr, expected_rr);
     }
 }

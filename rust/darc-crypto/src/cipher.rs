@@ -239,6 +239,101 @@ pub fn apply_in_place(
     }
 }
 
+/// Why a streaming encrypt or decrypt could not run.
+#[derive(Debug)]
+pub enum StreamError {
+    Cipher(Error),
+    Io(std::io::Error),
+}
+
+impl core::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StreamError::Cipher(e) => write!(f, "{e}"),
+            StreamError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+/// Encrypt or decrypt `reader` to `writer` in 256 KiB chunks, keeping the
+/// CTR/CFB mode state across chunk boundaries.
+pub fn apply_stream<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
+    cipher: Cipher,
+    mode: Mode,
+    key: &[u8],
+    iv: &[u8],
+    encrypting: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), StreamError> {
+    let want = cipher.block_length();
+    if iv.len() != want {
+        return Err(StreamError::Cipher(Error::IvLength { got: iv.len(), want }));
+    }
+    struct StreamOp<'a, R: ?Sized, W: ?Sized> {
+        key: &'a [u8],
+        iv: &'a [u8],
+        mode: Mode,
+        encrypting: bool,
+        reader: &'a mut R,
+        writer: &'a mut W,
+    }
+    impl<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized> WithCipher for StreamOp<'_, R, W> {
+        type Out = Result<(), StreamError>;
+        fn call<C>(self) -> Self::Out
+        where
+            C: BlockCipherEncrypt + BlockSizeUser + KeyInit,
+        {
+            let key_len = self.key.len();
+            let c = match C::new_from_slice(self.key) {
+                Ok(c) => c,
+                Err(_) => return Err(StreamError::Cipher(Error::KeyLength(key_len))),
+            };
+            let mut buf = vec![0u8; 256 * 1024];
+            match self.mode {
+                Mode::Ctr => {
+                    let mut st = ctr::Ctr::new(&c, self.iv);
+                    loop {
+                        let n = match self.reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(StreamError::Io(e)),
+                        };
+                        st.apply(&mut buf[..n]);
+                        self.writer.write_all(&buf[..n]).map_err(StreamError::Io)?;
+                    }
+                }
+                Mode::Cfb => {
+                    let mut st = cfb::Cfb::new(&c, self.iv);
+                    loop {
+                        let n = match self.reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(StreamError::Io(e)),
+                        };
+                        if self.encrypting {
+                            st.encrypt(&mut buf[..n]);
+                        } else {
+                            st.decrypt(&mut buf[..n]);
+                        }
+                        self.writer.write_all(&buf[..n]).map_err(StreamError::Io)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    let key_len = key.len();
+    match with_cipher(cipher, key_len, StreamOp { key, iv, mode, encrypting, reader, writer }) {
+        Some(r) => r,
+        None => Err(StreamError::Cipher(Error::KeyLength(key_len))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +446,48 @@ mod tests {
             with_cipher(c, n, Chunked { key: &key, iv: &iv, data: &mut chunked })
                 .expect("dispatches");
             assert_eq!(whole, chunked, "{c:?} whole-buffer differs from the chunked loop");
+        }
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+
+    impl std::io::Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn apply_stream_matches_apply_in_place_across_chunkings() {
+        let plain: Vec<u8> = (0..300_013u32)
+            .map(|i| (i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) as u8)
+            .collect();
+        for c in [Cipher::Aes, Cipher::Blowfish, Cipher::Serpent, Cipher::Twofish] {
+            for m in [Mode::Ctr, Mode::Cfb] {
+                let key = vec![0x5au8; c.max_key_length()];
+                let iv = vec![0xa5u8; c.block_length()];
+                let mut expected_ct = plain.clone();
+                apply_in_place(c, m, &key, &iv, true, &mut expected_ct).expect("in-place enc");
+
+                for step in [13usize, 1000, 300_013] {
+                    let mut r = ChunkedReader { data: &plain, pos: 0, step };
+                    let mut ct = Vec::new();
+                    apply_stream(c, m, &key, &iv, true, &mut r, &mut ct).expect("stream enc");
+                    assert_eq!(ct, expected_ct, "{c:?}/{m:?} step={step} enc mismatch");
+
+                    let mut r2 = ChunkedReader { data: &ct, pos: 0, step };
+                    let mut pt = Vec::new();
+                    apply_stream(c, m, &key, &iv, false, &mut r2, &mut pt).expect("stream dec");
+                    assert_eq!(pt, plain, "{c:?}/{m:?} step={step} dec mismatch");
+                }
+            }
         }
     }
 }

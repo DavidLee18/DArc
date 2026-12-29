@@ -266,6 +266,65 @@ pub fn build(g: &Geometry, protected: &[u8], crcs_offset: u64) -> Bodies {
     Bodies { sectors, crcs: out.into_bytes() }
 }
 
+/// Single-pass streaming counterpart to [`build`].
+///
+/// Reads `protected_len` bytes from `reader` in `sector_size` chunks, updating
+/// both the sector CRCs and the XOR parity in one pass, then calls
+/// `crcs_offset_for(&sectors)` to learn the CRC block's offset before writing
+/// its header and trailing CRCs.
+pub fn build_from_reader<R: std::io::Read, F>(
+    g: &Geometry,
+    reader: &mut R,
+    protected_len: u64,
+    crcs_offset_for: F,
+) -> std::io::Result<Bodies>
+where
+    F: FnOnce(&[u8]) -> u64,
+{
+    let ss = g.sector_size as usize;
+    let mut sectors = vec![0u8; (g.rec_sectors * g.sector_size) as usize];
+    let mut idx = match g.rec_sectors {
+        0 => 0,
+        n => (n - (g.arc_sectors % n)) % n,
+    };
+
+    let mut limited = std::io::Read::take(reader, protected_len);
+    let mut buf = vec![0u8; ss];
+    let mut arc_crcs: Vec<u32> = Vec::with_capacity(g.arc_sectors as usize);
+    loop {
+        let n = crate::pipe::read_full(&mut limited, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        arc_crcs.push(crc::calc(chunk));
+        if g.rec_sectors > 0 {
+            let base = idx as usize * ss;
+            for (i, b) in chunk.iter().enumerate() {
+                sectors[base + i] ^= b;
+            }
+            idx = (idx + 1) % g.rec_sectors;
+        }
+    }
+
+    let crcs_offset = crcs_offset_for(&sectors);
+    let mut out = OutStream::new();
+    out.string(version(g.rec_sectors));
+    assert!(out.varint(protected_len), "protected size is unrepresentable");
+    assert!(out.varint(crcs_offset), "offset is unrepresentable");
+    out.list(&[(g.sector_size, g.rec_sectors)], |o, (sec_sz, rs)| {
+        assert!(o.varint(*sec_sz), "sector size is unrepresentable");
+        assert!(o.varint(*rs), "recovery sector count is unrepresentable");
+    });
+    for c in arc_crcs {
+        out.crc(c);
+    }
+    for i in 0..g.rec_sectors as usize {
+        out.crc(crc::calc(&sectors[i * ss..(i + 1) * ss]));
+    }
+    Ok(Bodies { sectors, crcs: out.into_bytes() })
+}
+
 /// What the CRC block's header describes — `readControlInfo`
 /// (`ArcRecover.hs:200`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,6 +469,83 @@ pub fn scan(blocks: &[ArchiveBlock], data: &[u8]) -> Result<Scan, Error> {
         if crc::calc(chunk) != stored {
             bad.push(n as u64);
         }
+    }
+    Ok(Scan { control, bad, parity, stored_crcs })
+}
+
+/// Streaming counterpart to [`scan`]: reads only the two recovery blocks and
+/// then walks the protected region in `sector_size` chunks from `path`.
+pub fn scan_from_file(blocks: &[ArchiveBlock], path: &std::path::Path) -> Result<Scan, Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    let rec: Vec<&ArchiveBlock> =
+        blocks.iter().filter(|b| b.block_type == BlockType::Recovery).collect();
+    if rec.len() < 2 {
+        return Err(Error::Absent);
+    }
+    let (sectors_block, crcs_block) = (rec[0], rec[1]);
+
+    let mut f = std::fs::File::open(path).map_err(|_| Error::Truncated)?;
+    let file_len = f.metadata().map_err(|_| Error::Truncated)?.len();
+    let mut read_block = |b: &ArchiveBlock| -> Result<Vec<u8>, Error> {
+        let end = b.pos.checked_add(b.comp_size).ok_or(Error::Truncated)?;
+        if end > file_len {
+            return Err(Error::Truncated);
+        }
+        let len = usize::try_from(b.comp_size).map_err(|_| Error::Truncated)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| Error::Truncated)?;
+        buf.resize(len, 0);
+        f.seek(SeekFrom::Start(b.pos)).map_err(|_| Error::Truncated)?;
+        f.read_exact(&mut buf).map_err(|_| Error::Truncated)?;
+        Ok(buf)
+    };
+
+    let crcs_body = read_block(crcs_block)?;
+    let (control, crcs_at) = read_control(&crcs_body, crcs_block.pos)?;
+    let mut parity = read_block(sectors_block)?;
+
+    let ss = usize::try_from(control.sector_size).map_err(|_| Error::Malformed)?;
+    let arc_sectors = control.arcsize.div_ceil(control.sector_size);
+    let end = control.init_pos.checked_add(control.arcsize).ok_or(Error::Truncated)?;
+    if end > file_len {
+        return Err(Error::Truncated);
+    }
+
+    f.seek(SeekFrom::Start(control.init_pos)).map_err(|_| Error::Truncated)?;
+    let mut limited = Read::take(f, control.arcsize);
+    let mut buf = vec![0u8; ss];
+    let mut idx = match control.rec_sectors {
+        0 => 0,
+        n => (n - (arc_sectors % n)) % n,
+    };
+    let mut bad = Vec::new();
+    let mut stored_crcs = Vec::with_capacity(usize::try_from(arc_sectors).unwrap_or(0));
+    let mut crcs = crate::bytestream::InStream::new(&crcs_body[crcs_at..]);
+    let mut n = 0u64;
+    loop {
+        let got = crate::pipe::read_full(&mut limited, &mut buf).map_err(|_| Error::Truncated)?;
+        if got == 0 {
+            break;
+        }
+        let chunk = &buf[..got];
+        if control.rec_sectors > 0 {
+            let base = (idx as usize).checked_mul(ss).ok_or(Error::Malformed)?;
+            match parity.get_mut(base..base + chunk.len()) {
+                Some(dst) => {
+                    for (d, s) in dst.iter_mut().zip(chunk) {
+                        *d ^= s;
+                    }
+                }
+                None => return Err(Error::Truncated),
+            }
+            idx = (idx + 1) % control.rec_sectors;
+        }
+        let stored = crcs.crc().map_err(|_| Error::Malformed)?;
+        stored_crcs.push(stored);
+        if crc::calc(chunk) != stored {
+            bad.push(n);
+        }
+        n = n.saturating_add(1);
     }
     Ok(Scan { control, bad, parity, stored_crcs })
 }
@@ -736,5 +872,50 @@ mod tests {
         }
         assert_eq!(b.sectors, expect);
         assert_ne!(b.sectors, vec![0u8; 16], "the sectors were never written");
+    }
+
+    #[test]
+    fn build_from_reader_and_scan_from_file_match_in_memory() {
+        let protected: Vec<u8> = (0..12_345u32).map(|i| (i.wrapping_mul(29) % 251) as u8).collect();
+        let g = geometry("4%", protected.len() as u64, 16 * 1024 * 1024).expect("geom");
+        let expected = build(&g, &protected, 555);
+        let mut cursor = std::io::Cursor::new(&protected);
+        let streamed =
+            build_from_reader(&g, &mut cursor, protected.len() as u64, |_| 555).expect("stream");
+        assert_eq!(streamed.sectors, expected.sectors);
+        assert_eq!(streamed.crcs, expected.crcs);
+
+        let mut w = crate::writer::Writer::new();
+        w.write_header();
+        let data_block = w
+            .write_data(&protected, crate::writer::no_compression(), 1)
+            .expect("data");
+        let entry = crate::directory::Entry {
+            stored_name: "f.bin".to_string(),
+            size: protected.len() as u64,
+            time: 0,
+            is_dir: false,
+            crc: crc::calc(&protected),
+            block: 0,
+            pos_in_block: 0,
+        };
+        w.write_directory(&[data_block], &[entry]);
+        let arc = w
+            .finish_with_recovery("", "4%", false, 16 * 1024 * 1024)
+            .expect("rr");
+        let (_, footer) =
+            crate::archive::read_footer(&arc, &crate::passwords::Passwords::default())
+                .expect("footer");
+        let path = std::env::temp_dir().join(format!("darc-rr-scan-{}.arc", std::process::id()));
+        std::fs::write(&path, &arc).expect("write");
+
+        let mem_scan = scan(&footer.blocks, &arc).expect("mem scan");
+        let file_scan = scan_from_file(&footer.blocks, &path).expect("file scan");
+        drop(std::fs::remove_file(&path));
+
+        assert_eq!(file_scan.control, mem_scan.control);
+        assert_eq!(file_scan.bad, mem_scan.bad);
+        assert_eq!(file_scan.parity, mem_scan.parity);
+        assert_eq!(file_scan.stored_crcs, mem_scan.stored_crcs);
     }
 }
