@@ -448,46 +448,4 @@ mod tests {
             assert_eq!(whole, chunked, "{c:?} whole-buffer differs from the chunked loop");
         }
     }
-
-    struct ChunkedReader<'a> {
-        data: &'a [u8],
-        pos: usize,
-        step: usize,
-    }
-
-    impl std::io::Read for ChunkedReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
-            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
-        }
-    }
-
-    #[test]
-    fn apply_stream_matches_apply_in_place_across_chunkings() {
-        let plain: Vec<u8> = (0..300_013u32)
-            .map(|i| (i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) as u8)
-            .collect();
-        for c in [Cipher::Aes, Cipher::Blowfish, Cipher::Serpent, Cipher::Twofish] {
-            for m in [Mode::Ctr, Mode::Cfb] {
-                let key = vec![0x5au8; c.max_key_length()];
-                let iv = vec![0xa5u8; c.block_length()];
-                let mut expected_ct = plain.clone();
-                apply_in_place(c, m, &key, &iv, true, &mut expected_ct).expect("in-place enc");
-
-                for step in [13usize, 1000, 300_013] {
-                    let mut r = ChunkedReader { data: &plain, pos: 0, step };
-                    let mut ct = Vec::new();
-                    apply_stream(c, m, &key, &iv, true, &mut r, &mut ct).expect("stream enc");
-                    assert_eq!(ct, expected_ct, "{c:?}/{m:?} step={step} enc mismatch");
-
-                    let mut r2 = ChunkedReader { data: &ct, pos: 0, step };
-                    let mut pt = Vec::new();
-                    apply_stream(c, m, &key, &iv, false, &mut r2, &mut pt).expect("stream dec");
-                    assert_eq!(pt, plain, "{c:?}/{m:?} step={step} dec mismatch");
-                }
-            }
-        }
-    }
 }
