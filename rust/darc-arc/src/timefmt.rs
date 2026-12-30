@@ -35,10 +35,10 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub fn local_offset_seconds() -> i64 {
     // SAFETY: localtime_r writes into a tm we own; time 0 is always valid.
     unsafe {
-        let t: i64 = 0;
+        let t: std::ffi::c_long = 0;
         let mut tm: Tm = std::mem::zeroed();
         localtime_r(&t, &mut tm);
-        tm.tm_gmtoff
+        i64::from(tm.tm_gmtoff)
     }
 }
 
@@ -54,13 +54,17 @@ struct Tm {
     tm_wday: i32,
     tm_yday: i32,
     tm_isdst: i32,
-    tm_gmtoff: i64,
-    tm_zone: *const i8,
+    // POSIX/glibc/macOS declare `tm_gmtoff` as `long int` (4 bytes on 32-bit
+    // ILP32, 8 bytes on 64-bit LP64). Hardcoding `i64` here read the adjacent
+    // `tm_zone` pointer into the upper 32 bits on i686 Linux, turning listing
+    // years into 12-digit ASLR garbage.
+    tm_gmtoff: std::ffi::c_long,
+    tm_zone: *const std::ffi::c_char,
 }
 
 #[cfg(not(windows))]
 extern "C" {
-    fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+    fn localtime_r(t: *const std::ffi::c_long, tm: *mut Tm) -> *mut Tm;
 }
 
 /// The Windows CRT has neither `localtime_r` nor `tm_gmtoff` — its `struct tm`
@@ -106,3 +110,25 @@ pub fn local_offset_seconds() -> i64 {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any valid IANA timezone offset fits inside UTC-12..=UTC+14. On 32-bit
+    /// Linux, declaring `tm_gmtoff` as `i64` instead of `c_long` pulled the
+    /// adjacent `tm_zone` pointer into the upper 32 bits and produced 12-digit
+    /// years from `format_time`.
+    #[test]
+    fn local_offset_is_within_valid_timezone_range() {
+        let off = local_offset_seconds();
+        assert!(
+            (-12 * 3600..=14 * 3600).contains(&off),
+            "nonsensical timezone offset: {off}"
+        );
+        let epoch = format_time(0);
+        assert!(
+            epoch.starts_with("1969-12-31 ") || epoch.starts_with("1970-01-01 "),
+            "unexpected epoch formatting: {epoch}"
+        );
+    }
+}

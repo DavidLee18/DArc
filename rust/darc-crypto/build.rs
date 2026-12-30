@@ -33,10 +33,13 @@ fn main() {
     // and why it cannot reach the generated bindings.
     let os_define = if cfg!(target_os = "windows") { "-DFREEARC_WIN" } else { "-DFREEARC_UNIX" };
 
-    // libclang does not know the `gnullvm` environment and rejects the whole
-    // triple; the `-gnu` spelling describes the same thing to a C header.
-    // Same fix as darc-codecs/build.rs, which has the long version.
-    let clang_target = env::var("TARGET").unwrap_or_default().replace("-gnullvm", "-gnu");
+    // libclang does not know the `gnullvm` environment or Rust's tier-3 `win7`
+    // vendor; the standard `-pc-...-gnu` spelling describes the same thing to
+    // a C header. Same fix as darc-codecs/build.rs, which has the long version.
+    let clang_target = env::var("TARGET")
+        .unwrap_or_default()
+        .replace("-gnullvm", "-gnu")
+        .replace("-win7-", "-pc-");
 
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")

@@ -30,17 +30,24 @@ outside the Rust toolchain — no ncurses, no libcurl, no system TLS.
 `--original http://…` fetches a remote copy by byte range and is on by default;
 `--no-default-features` removes it and its entire dependency subtree.
 
-For Windows, cross-compile rather than building on Windows:
+For Windows (and 32-bit Linux), cross-compile from Linux:
 
 ```bash
 cargo build --release --manifest-path rust/Cargo.toml \
-  --target x86_64-pc-windows-gnu      -p darc-arc --bin darc   # needs mingw-w64
+  --target x86_64-pc-windows-gnu      -p darc-arc --bin darc   # Windows 64-bit (mingw-w64)
 cargo build --release --manifest-path rust/Cargo.toml \
-  --target aarch64-pc-windows-gnullvm -p darc-arc --bin darc   # needs llvm-mingw
+  --target i686-pc-windows-gnu        -p darc-arc --bin darc   # Windows 10+ 32-bit (mingw-w64 i686)
+RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path rust/Cargo.toml -Z build-std \
+  --target i686-win7-windows-gnu      -p darc-arc --bin darc   # Windows 7 SP1+ 32-bit (mingw-w64 i686)
+cargo build --release --manifest-path rust/Cargo.toml \
+  --target aarch64-pc-windows-gnullvm -p darc-arc --bin darc   # Windows ARM64 (llvm-mingw)
+cargo build --release --manifest-path rust/Cargo.toml \
+  --target i686-unknown-linux-gnu     -p darc-arc --bin darc   # Linux 32-bit (gcc-multilib + g++-multilib)
 ```
 
-Both targets are listed in `rust-toolchain.toml`, so rustup installs them on
-demand.
+The tier-1/tier-2 targets and `rust-src` (for `i686-win7-windows-gnu`'s `-Z build-std`)
+are listed in `rust-toolchain.toml`, so rustup installs them on demand. `.cargo/config.toml`
+configures the `i686-win7-windows-gnu` linker and C cross-compiler automatically.
 
 ### `unarc`, the extractor and SFX module
 
