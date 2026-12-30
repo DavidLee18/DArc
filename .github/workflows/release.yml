@@ -58,6 +58,9 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux-amd64
+          - os: ubuntu-latest
+            label: linux-x86
+            rust-target: i686-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             label: linux-arm64
           - os: macos-latest
@@ -91,6 +94,13 @@ jobs:
           echo "::error::tag $ver does not match rust/Cargo.toml version $crate"
           exit 1; }
 
+    - name: Install 32-bit multilib toolchain
+      timeout-minutes: 10
+      if: matrix.rust-target == 'i686-unknown-linux-gnu'
+      uses: ./.github/actions/apt-install
+      with:
+        packages: gcc-multilib g++-multilib
+
     # This one had no Cache LLVM step beside it, unlike build.yml's -- a fourth
     # drift between the two copies, costing only time rather than correctness.
     # The action carries the cache, so it is fixed by using it.
@@ -105,20 +115,40 @@ jobs:
     # disk to prepend. Every release before this one shipped that gap.
     - name: Build
       run: |
-        cargo build --release --manifest-path rust/Cargo.toml -p darc-arc --bin darc
-        cargo build --release --manifest-path rust/Cargo.toml -p darc-unarc
+        set -euo pipefail
+        if [ -n "${{ matrix.rust-target }}" ]; then
+          cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust-target }} -p darc-arc --bin darc
+          cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust-target }} -p darc-unarc
+        else
+          cargo build --release --manifest-path rust/Cargo.toml -p darc-arc --bin darc
+          cargo build --release --manifest-path rust/Cargo.toml -p darc-unarc
+        fi
 
     - name: Verify binary
       run: |
-        test -s rust/target/release/darc || { echo "::error::build produced no darc"; exit 1; }
-        test -s rust/target/release/unarc || { echo "::error::build produced no unarc"; exit 1; }
-        ./rust/target/release/darc | head -1
+        set -euo pipefail
+        bindir="rust/target/${{ matrix.rust-target && format('{0}/release', matrix.rust-target) || 'release' }}"
+        test -s "$bindir/darc" || { echo "::error::build produced no darc"; exit 1; }
+        test -s "$bindir/unarc" || { echo "::error::build produced no unarc"; exit 1; }
+        if [ "${{ matrix.rust-target }}" = "i686-unknown-linux-gnu" ]; then
+          for f in "$bindir/darc" "$bindir/unarc"; do
+            desc=$(file -b "$f")
+            echo "$f: $desc"
+            case "$desc" in
+              *32-bit*80386*|*32-bit*i386*) ;;
+              *) echo "::error::not a 32-bit x86 ELF binary: $desc"; exit 1 ;;
+            esac
+          done
+        fi
+        out=$("./$bindir/darc" 2>&1 || true)
+        printf '%s\n' "$out" | head -1
 
     # Round-tripping here rather than trusting Build CI: this is the artifact
     # users actually receive, and it is built by a different workflow.
     - name: Round-trip the release binary
       run: |
-        Tests/run-tests.sh rust/target/release/darc
+        bindir="rust/target/${{ matrix.rust-target && format('{0}/release', matrix.rust-target) || 'release' }}"
+        Tests/run-tests.sh "$PWD/$bindir/darc"
 
     - name: Package
       run: |
@@ -131,11 +161,12 @@ jobs:
           ver="$GITHUB_REF_NAME"
         fi
         ver="${ver#v}"
+        bindir="rust/target/${{ matrix.rust-target && format('{0}/release', matrix.rust-target) || 'release' }}"
         stage="darc-$ver-${{ matrix.label }}"
         mkdir -p "dist/$stage"
-        cp rust/target/release/darc "dist/$stage/darc"
+        cp "$bindir/darc" "dist/$stage/darc"
         # The extractor, and the module `-sfx` prepends. Both roles, one file.
-        cp rust/target/release/unarc "dist/$stage/unarc"
+        cp "$bindir/unarc" "dist/$stage/unarc"
         # darc.groups is the solid-ordering config the binary reads; shipping the
         # binary without it changes how archives are grouped.
         cp Tests/darc.groups "dist/$stage/darc.groups"
@@ -151,14 +182,13 @@ jobs:
         if-no-files-found: error
 
   # ── Windows, cross-compiled from Linux ──────────────────────────────────────
-  # amd64 uses Debian's mingw-w64 (GCC); arm64 uses llvm-mingw (Clang), because
-  # Debian packages x86_64 and i686 only. See compile-win64-c.
+  # amd64 and i686 (both Windows 10+ and Windows 7 SP1+) use Debian's mingw-w64
+  # (GCC); arm64 uses llvm-mingw (Clang), because Debian packages x86_64 and
+  # i686 only.
   #
-  # Neither is smoke-tested here. arm64 never could be -- Wine has no ARM64
-  # emulation -- and amd64 stopped being, because "Wine ran it" is a weaker
-  # claim about a SHIPPED artifact than "Windows ran it". Both are verified on
-  # real hardware, from the packaged zip, in the windows-amd64-verify and
-  # windows-arm64-verify jobs below, which publish waits for.
+  # None is smoke-tested here. All four are verified on real Windows hardware,
+  # from the packaged zip, in the windows-*-verify jobs below, which publish
+  # waits for.
   windows-cross:
     name: ${{ matrix.label }}
     runs-on: ubuntu-latest
@@ -172,11 +202,25 @@ jobs:
             exe: darc-win64.exe
             unarc-exe: unarc-win64.exe
             rust-target: x86_64-pc-windows-gnu
+            build-std: false
+          - arch: i686
+            label: windows-x86
+            exe: darc-win32.exe
+            unarc-exe: unarc-win32.exe
+            rust-target: i686-pc-windows-gnu
+            build-std: false
+          - arch: i686
+            label: windows-win7-x86
+            exe: darc-win7-x86.exe
+            unarc-exe: unarc-win7-x86.exe
+            rust-target: i686-win7-windows-gnu
+            build-std: true
           - arch: aarch64
             label: windows-arm64
             exe: darc-win-arm64.exe
             unarc-exe: unarc-win-arm64.exe
             rust-target: aarch64-pc-windows-gnullvm
+            build-std: false
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
@@ -202,6 +246,13 @@ jobs:
       with:
         packages: gcc-mingw-w64-x86-64 mingw-w64-x86-64-dev
 
+    - name: Install cross toolchain (i686)
+      timeout-minutes: 10
+      if: matrix.arch == 'i686'
+      uses: ./.github/actions/apt-install
+      with:
+        packages: gcc-mingw-w64-i686 mingw-w64-i686-dev
+
     # These two were the drift that stopped v3.0.0: build.yml's ARM64 job has
     # had them since c7a12c2 and this workflow never did, so the first release
     # run built four platforms and failed the fifth on a commit whose Build CI
@@ -223,15 +274,21 @@ jobs:
     - name: Build (Windows cross)
       run: |
         set -euo pipefail
-        # The ARM64 static-link flags are NOT here any more: they are a
-        # target-scoped entry in /.cargo/config.toml, so both workflows and a
-        # local cross-build get them from one place and no RUSTFLAGS line can go
-        # missing from one copy again. Do not reintroduce a RUSTFLAGS env var
-        # here -- it would override that config wholesale.
-        cargo build --release --manifest-path rust/Cargo.toml \
-          --target ${{ matrix.rust-target }} -p darc-arc --bin darc
-        cargo build --release --manifest-path rust/Cargo.toml \
-          --target ${{ matrix.rust-target }} -p darc-unarc
+        # The ARM64 static-link flags and Win7 linker/CC/AR are NOT here any
+        # more: they live in /.cargo/config.toml so both workflows and local
+        # cross-builds get them from one place. Do not set RUSTFLAGS here --
+        # it would override that config wholesale.
+        if [ "${{ matrix.build-std }}" = "true" ]; then
+          RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path rust/Cargo.toml \
+            -Z build-std --target ${{ matrix.rust-target }} -p darc-arc --bin darc
+          RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path rust/Cargo.toml \
+            -Z build-std --target ${{ matrix.rust-target }} -p darc-unarc
+        else
+          cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust-target }} -p darc-arc --bin darc
+          cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust-target }} -p darc-unarc
+        fi
         mkdir -p Tests
         cp "rust/target/${{ matrix.rust-target }}/release/darc.exe" "Tests/${{ matrix.exe }}"
         cp "rust/target/${{ matrix.rust-target }}/release/unarc.exe" "Tests/${{ matrix.unarc-exe }}"
@@ -240,9 +297,11 @@ jobs:
     # architecture, so a build that silently fell back to the wrong toolchain
     # failed there. With that script gone the check lives here. Note the old
     # `file ... | grep PE32+` form could not have caught it: that string is
-    # identical for both targets, which is why this matches the machine name.
+    # identical for both 64-bit targets, which is why this matches the machine
+    # name.
     - name: Verify binary
       run: |
+        set -euo pipefail
         # Both binaries, not just darc: unarc IS the SFX module, and if its
         # build step is ever dropped nothing else in this workflow would
         # notice -- the archive tools would still package and still pass.
@@ -252,11 +311,33 @@ jobs:
           echo "$f: $desc"
           case "${{ matrix.arch }}:$desc" in
             x86_64:*x86-64*|x86_64:*x86_64*)      ;;
+            i686:*PE32\ executable*80386*|i686:*PE32\ executable*i386*) ;;
             aarch64:*Aarch64*|aarch64:*ARM64*|aarch64:*aarch64*) ;;
             *) echo "::error::${{ matrix.arch }} build produced: $desc"; exit 1 ;;
           esac
           echo "binary: $(wc -c < "$f") bytes"
         done
+        if [ "${{ matrix.arch }}" = "i686" ]; then
+          for f in "Tests/${{ matrix.exe }}" "Tests/${{ matrix.unarc-exe }}"; do
+            imports=$(i686-w64-mingw32-objdump -p "$f" | grep -i "DLL Name" || true)
+            echo "$f imports:"
+            echo "$imports"
+            case "$imports" in
+              *libwinpthread*|*libgcc_s*|*libstdc++*|*libc++*|*libunwind*)
+                echo "::error::$f imports an unshipped toolchain DLL"
+                exit 1 ;;
+            esac
+          done
+        fi
+        if [ "${{ matrix.rust-target }}" = "i686-win7-windows-gnu" ]; then
+          bad=$(i686-w64-mingw32-objdump -p "Tests/${{ matrix.exe }}" "Tests/${{ matrix.unarc-exe }}" \
+            | grep -iE "WaitOnAddress|WakeByAddress|ProcessPrng|GetSystemTimePreciseAsFileTime|api-ms-win-core-synch-l1-2-0|bcryptprimitives" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Windows 7 binary imported Win8+/Win10-only APIs:"
+            echo "$bad"
+            exit 1
+          fi
+        fi
 
     # Neither architecture is exercised on this runner any more. Both are
     # verified on real Windows hardware, from the PACKAGED zip rather than from
@@ -404,9 +485,59 @@ jobs:
           *) echo "::error::unarc.exe did not reach its usage text"; exit 1 ;;
         esac
 
+  # ── Exercise the 32-bit Windows artifacts (Win10+ and Win7 SP1+) on Windows ──
+  # Both packaged zips are unpacked and smoke-tested under WOW64 on
+  # windows-latest before publish attaches them to the release.
+  windows-x86-verify:
+    needs: windows-cross
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        lfs: false
+        ref: ${{ github.event.inputs.tag || github.ref }}
+
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: windows-x86
+        path: dist/windows-x86
+
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: windows-win7-x86
+        path: dist/windows-win7-x86
+
+    - name: Unpack and smoke-test both 32-bit Windows packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        for label in windows-x86 windows-win7-x86; do
+          echo "=== Verifying $label ==="
+          zip=$(ls "dist/$label"/*.zip)
+          out_dir="unpacked/$label"
+          rm -rf "$out_dir"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$zip" -d "$out_dir"
+          else
+            7z x -y "-o$out_dir" "$zip" >/dev/null
+          fi
+          exe=$(ls "$out_dir"/*/darc.exe)
+          unarc="$(dirname "$exe")/unarc.exe"
+          test -s "$unarc" || { echo "::error::no unarc.exe in $label package"; exit 1; }
+          echo "testing $exe from $zip"
+          bash Tests/win-test.sh "$exe"
+          out=$("$unarc" 2>&1 || true)
+          echo "$out"
+          case "$out" in
+            *"Usage:"*) echo "$label unarc.exe runs" ;;
+            *) echo "::error::$label unarc.exe did not reach its usage text"; exit 1 ;;
+          esac
+        done
+
   # ── Attach everything to the release ────────────────────────────────────────
   publish:
-    needs: [ build, windows-cross, windows-amd64-verify, windows-arm64-verify ]
+    needs: [ build, windows-cross, windows-amd64-verify, windows-arm64-verify, windows-x86-verify ]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

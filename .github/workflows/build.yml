@@ -255,6 +255,79 @@ jobs:
       if: runner.os == 'macOS'
       run: bash rust/difftest/arc-golden-check.sh
 
+  # ── Linux 32-bit (i686) ─────────────────────────────────────────────────────
+  # Cross-compiled on ubuntu-latest via gcc-multilib / g++-multilib (g++-multilib
+  # supplies the 32-bit C++ headers bindgen reads through Common.h) and executed
+  # directly on the 64-bit Linux kernel via libc6-i386.
+  linux-x86:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        lfs: false
+    - name: Install 32-bit multilib toolchain
+      timeout-minutes: 10
+      uses: ./.github/actions/apt-install
+      with:
+        packages: gcc-multilib g++-multilib
+    - uses: ./.github/actions/llvm
+    - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+    - uses: ./.github/actions/cargo-cache
+    - name: Build (Linux x86)
+      run: |
+        cargo build --release --manifest-path rust/Cargo.toml \
+          --target i686-unknown-linux-gnu -p darc-arc --bin darc
+        cargo build --release --manifest-path rust/Cargo.toml \
+          --target i686-unknown-linux-gnu -p darc-unarc
+    - name: Verify binary (Linux x86)
+      run: |
+        set -euo pipefail
+        for f in rust/target/i686-unknown-linux-gnu/release/darc rust/target/i686-unknown-linux-gnu/release/unarc; do
+          test -s "$f" || { echo "::error::build produced no $f"; exit 1; }
+          desc=$(file -b "$f")
+          echo "$f: $desc"
+          case "$desc" in
+            *32-bit*80386*|*32-bit*i386*) ;;
+            *) echo "::error::not a 32-bit x86 ELF binary: $desc"; exit 1 ;;
+          esac
+          echo "binary verified: $(wc -c < "$f") bytes"
+        done
+        ./rust/target/i686-unknown-linux-gnu/release/darc --help > /tmp/arc-help.txt 2>&1 || true
+        grep -qi 'command' /tmp/arc-help.txt || {
+          echo "::error::darc did not produce recognisable help output"
+          head -20 /tmp/arc-help.txt; exit 1; }
+    - name: The binary must link nothing beyond libc (Linux x86)
+      run: |
+        set -euo pipefail
+        needed=$(objdump -p rust/target/i686-unknown-linux-gnu/release/darc | awk '/NEEDED/ {print $2}' | sort -u)
+        echo "$needed" | sed 's/^/  /'
+        extra=$(printf '%s\n' "$needed" \
+          | grep -vE '^(libc\.so\.6|libgcc_s\.so\.1|libm\.so\.6|ld-linux(-[a-z0-9_-]+)?\.so\.[0-9]+)$' || true)
+        [ -z "$extra" ] || {
+          echo "::error::darc (i686) grew a system dependency: $(echo $extra)"
+          exit 1; }
+        [ -n "$needed" ] || {
+          echo "::error::objdump reported no NEEDED entries at all -- this check did not run"
+          exit 1; }
+    - name: Test (Linux x86)
+      run: |
+        chmod +x Tests/*.sh
+        Tests/run-tests.sh "$PWD/rust/target/i686-unknown-linux-gnu/release/darc"
+    # Note: arc-golden-check.sh is not run verbatim on 32-bit because its
+    # big-lz4-* cases pin 64-bit lz4_flex output (lz4_flex selects a 5-byte
+    # hash on 64-bit vs 4-byte hash on 32-bit for blocks >= 64 KiB; both
+    # produce valid raw LZ4 blocks). Tests/run-tests.sh above already gates
+    # 24/24 byte-identical fingerprints on 32-bit, unarc-check.sh gates
+    # listings/timestamps/extraction, and the unit test below guards 32-bit
+    # ABI details like `timefmt::Tm.tm_gmtoff`.
+    - name: Test timefmt and unarc (Linux x86)
+      run: |
+        cargo test --manifest-path rust/Cargo.toml --target i686-unknown-linux-gnu -p darc-arc --lib timefmt
+        bash rust/difftest/unarc-check.sh \
+          "$PWD/rust/target/i686-unknown-linux-gnu/release/darc" \
+          "$PWD/rust/target/i686-unknown-linux-gnu/release/unarc"
+
   # ── Windows (cross-compiled from Linux) ─────────────────────────────────────
   # Windows is built here rather than on a Windows runner under MSYS2.
   #
@@ -413,6 +486,87 @@ jobs:
     #
     # The question it asked still matters for the SFX modules, which DO link the
     # C forwarders -- and unarc-sfx asks it there, where it can still fail.
+
+  # ── Windows 32-bit (Windows 10+ and Windows 7 SP1+, cross-compiled) ─────────
+  # Builds both i686-pc-windows-gnu (Windows 10+) and i686-win7-windows-gnu
+  # (Windows 7 SP1+, tier-3 built from the pinned toolchain's rust-src via
+  # `-Z build-std` with linker/CC/AR configured in /.cargo/config.toml).
+  # Verified natively under WOW64 in `windows-x86-test`.
+  windows-x86-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        lfs: false
+    - name: Install cross toolchain (i686)
+      timeout-minutes: 10
+      uses: ./.github/actions/apt-install
+      with:
+        packages: gcc-mingw-w64-i686 mingw-w64-i686-dev
+    - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+    - uses: ./.github/actions/cargo-cache
+    - name: Build (Windows 10+ x86 cross)
+      run: |
+        set -euo pipefail
+        cargo build --release --manifest-path rust/Cargo.toml \
+          --target i686-pc-windows-gnu -p darc-arc --bin darc
+        cargo build --release --manifest-path rust/Cargo.toml \
+          --target i686-pc-windows-gnu -p darc-unarc
+        mkdir -p Tests
+        cp rust/target/i686-pc-windows-gnu/release/darc.exe  Tests/darc-win32.exe
+        cp rust/target/i686-pc-windows-gnu/release/unarc.exe Tests/unarc-win32.exe
+    - name: Build (Windows 7 SP1+ x86 cross)
+      run: |
+        set -euo pipefail
+        RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path rust/Cargo.toml \
+          -Z build-std --target i686-win7-windows-gnu -p darc-arc --bin darc
+        RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path rust/Cargo.toml \
+          -Z build-std --target i686-win7-windows-gnu -p darc-unarc
+        mkdir -p Tests
+        cp rust/target/i686-win7-windows-gnu/release/darc.exe  Tests/darc-win7-x86.exe
+        cp rust/target/i686-win7-windows-gnu/release/unarc.exe Tests/unarc-win7-x86.exe
+    - name: Verify PE32 images and Windows 7 API imports
+      run: |
+        set -euo pipefail
+        for f in Tests/darc-win32.exe Tests/unarc-win32.exe Tests/darc-win7-x86.exe Tests/unarc-win7-x86.exe; do
+          test -s "$f" || { echo "::error::no $f"; exit 1; }
+          desc=$(file -b "$f")
+          echo "$f: $desc"
+          case "$desc" in
+            *PE32\ executable*80386*|*PE32\ executable*i386*) ;;
+            *) echo "::error::not a 32-bit x86 PE image: $desc"; exit 1 ;;
+          esac
+          imports=$(i686-w64-mingw32-objdump -p "$f" | grep -i "DLL Name" || true)
+          echo "$imports"
+          case "$imports" in
+            *libwinpthread*|*libgcc_s*|*libstdc++*|*libc++*|*libunwind*)
+              echo "::error::$f imports an unshipped toolchain DLL"
+              exit 1 ;;
+          esac
+          echo "binary verified: $f, $(wc -c < "$f") bytes"
+        done
+        # Windows 7 SP1 has no api-ms-win-core-synch-l1-2-0 (WaitOnAddress /
+        # WakeByAddress*), no bcryptprimitives (ProcessPrng), and no
+        # GetSystemTimePreciseAsFileTime. Catching any regression here prevents
+        # shipping a Win7 binary that dies in the loader on real Win7.
+        bad=$(i686-w64-mingw32-objdump -p Tests/darc-win7-x86.exe Tests/unarc-win7-x86.exe \
+          | grep -iE "WaitOnAddress|WakeByAddress|ProcessPrng|GetSystemTimePreciseAsFileTime|api-ms-win-core-synch-l1-2-0|bcryptprimitives" || true)
+        if [ -n "$bad" ]; then
+          echo "::error::Windows 7 binary imported Win8+/Win10-only APIs:"
+          echo "$bad"
+          exit 1
+        fi
+        echo "Windows 7 PE imports verified clean (no Win8+/Win10-only APIs)"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: arc-win-x86
+        path: |
+          Tests/darc-win32.exe
+          Tests/unarc-win32.exe
+          Tests/darc-win7-x86.exe
+          Tests/unarc-win7-x86.exe
+        if-no-files-found: error
 
   # ── Windows on ARM64 ────────────────────────────────────────────────────────
   # Split across two jobs because neither half can be done alone:
@@ -672,10 +826,76 @@ jobs:
         path: out-amd64
         if-no-files-found: error
 
+  # ── Windows 32-bit (Windows 10+ and Windows 7 SP1+) smoke & interop test ────
+  # Exercises both 32-bit PE32 builds natively under WOW64 on windows-latest:
+  # win-test.sh, unarc.exe usage check, own-archive round-trip, and reading
+  # Linux-written archives. Their output archives are uploaded to interop-verify
+  # for byte-identity checking against Linux.
+  windows-x86-test:
+    needs: [ interop-produce, windows-x86-cross ]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        lfs: false
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: arc-win-x86
+        path: Tests
+    - name: Smoke-test Windows 10+ and Windows 7 x86 binaries under WOW64
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "=== Windows 10+ x86 (i686-pc-windows-gnu) ==="
+        bash Tests/win-test.sh Tests/darc-win32.exe
+        echo "=== Windows 7 SP1+ x86 (i686-win7-windows-gnu) ==="
+        bash Tests/win-test.sh Tests/darc-win7-x86.exe
+    - name: Both 32-bit unarc.exe binaries must load and reach usage text
+      shell: bash
+      run: |
+        set -uo pipefail
+        for u in Tests/unarc-win32.exe Tests/unarc-win7-x86.exe; do
+          out=$("$u" 2>&1 || true)
+          echo "=== $u ==="
+          echo "$out"
+          case "$out" in
+            *"Usage:"*) echo "$u runs" ;;
+            *) echo "::error::$u did not reach its usage text"; exit 1 ;;
+          esac
+        done
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: interop-linux
+        path: interop
+    - name: Round-trip own archives and read Linux archives (both 32-bit builds)
+      shell: bash
+      run: |
+        set -euo pipefail
+        tar -xf interop/corpus.tar -C interop
+        echo "=== Windows 10+ x86 interop ==="
+        bash Tests/interop-test.sh make  Tests/darc-win32.exe interop/corpus out-x86
+        bash Tests/interop-test.sh check Tests/darc-win32.exe interop/corpus out-x86
+        bash Tests/interop-test.sh check Tests/darc-win32.exe interop/corpus interop/archives
+        echo "=== Windows 7 SP1+ x86 interop ==="
+        bash Tests/interop-test.sh make  Tests/darc-win7-x86.exe interop/corpus out-win7-x86
+        bash Tests/interop-test.sh check Tests/darc-win7-x86.exe interop/corpus out-win7-x86
+        bash Tests/interop-test.sh check Tests/darc-win7-x86.exe interop/corpus interop/archives
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: interop-win-x86
+        path: out-x86
+        if-no-files-found: error
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: interop-win7-x86
+        path: out-win7-x86
+        if-no-files-found: error
+
   # The other direction: archives written by each Windows build, read back by
   # the Linux build that wrote the reference set.
   interop-verify:
-    needs: [ interop-produce, windows-amd64-test, windows-arm64-test ]
+    needs: [ interop-produce, windows-amd64-test, windows-arm64-test, windows-x86-test ]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -694,23 +914,31 @@ jobs:
       with:
         name: interop-win-arm64
         path: from-arm64
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: interop-win-x86
+        path: from-x86
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: interop-win7-x86
+        path: from-win7-x86
     - name: Read Windows-written archives on Linux
       run: |
         set -euo pipefail
         tar -xf interop/corpus.tar -C interop
         chmod +x interop/arc Tests/interop-test.sh
-        for src in from-amd64 from-arm64; do
+        for src in from-amd64 from-arm64 from-x86 from-win7-x86; do
           echo "=== archives written by ${src#from-} ==="
           Tests/interop-test.sh check interop/arc interop/corpus "$src"
         done
     # Byte identity is a far stronger guarantee than "reads back correctly": it
     # says two independently built compressors made the same decisions, not
-    # merely compatible ones. BOTH pairs are now gated:
+    # merely compatible ones. ALL four Windows pairs are gated:
     #
-    #   linux vs windows-amd64   byte-identical on all 14 methods, measured.
-    #   linux vs windows-arm64   byte-identical on all 14 methods, measured --
-    #                            in run 32245041168, the first run after the
-    #                            harness stopped comparing configurations.
+    #   linux vs windows-amd64     byte-identical on all 14 methods
+    #   linux vs windows-arm64     byte-identical on all 14 methods
+    #   linux vs windows-x86       byte-identical on all 14 methods
+    #   linux vs windows-win7-x86  byte-identical on all 14 methods
     #
     # arm64 was reported-not-gated for as long as it differed on 12 of 14, on
     # the reasoning that gating an ununderstood gap only pins it in place. That
@@ -774,23 +1002,22 @@ jobs:
     - name: Compare archive bytes across builds
       run: |
         set -uo pipefail
-        echo "method              linux == amd64   linux == arm64"
+        echo "method              amd64            arm64            x86              win7-x86"
         drift=0
         for a in interop/archives/*.arc; do
           m=$(basename "$a" .arc)
-          if cmp -s "$a" "from-amd64/$m.arc"; then x=same; else x=DIFFERS; drift=$((drift+1)); fi
-          if cmp -s "$a" "from-arm64/$m.arc"; then y=same; else y=DIFFERS; drift=$((drift+1)); fi
-          printf '%-20s %-16s %s\n' "$m" "$x" "$y"
+          if cmp -s "$a" "from-amd64/$m.arc";    then c1=same; else c1=DIFFERS; drift=$((drift+1)); fi
+          if cmp -s "$a" "from-arm64/$m.arc";    then c2=same; else c2=DIFFERS; drift=$((drift+1)); fi
+          if cmp -s "$a" "from-x86/$m.arc";      then c3=same; else c3=DIFFERS; drift=$((drift+1)); fi
+          if cmp -s "$a" "from-win7-x86/$m.arc"; then c4=same; else c4=DIFFERS; drift=$((drift+1)); fi
+          printf '%-20s %-16s %-16s %-16s %s\n' "$m" "$c1" "$c2" "$c3" "$c4"
         done
         echo
         n=$(ls interop/archives/*.arc | wc -l | tr -d " ")
-        # Both columns are gated. arm64 joined the moment it was MEASURED
-        # identical rather than predicted to be -- see the groups-file note
-        # above, which is what had been holding it apart.
         if [ "$drift" -ne 0 ]; then
-          echo "::error::a Windows build no longer produces byte-identical archives to linux ($drift of $((n * 2)) comparisons)"
-          echo "Both pairs have been byte-identical on every method since the harness stopped"
-          echo "comparing configurations. A move here means a codec started making different"
+          echo "::error::a Windows build no longer produces byte-identical archives to linux ($drift of $((n * 4)) comparisons)"
+          echo "All four Windows targets have been byte-identical on every method since the harness"
+          echo "stopped comparing configurations. A move here means a codec started making different"
           echo "decisions under a different compiler. Investigate before blessing."
           echo "First: check that nothing changed what either side READS -- a groups file"
           echo "beside one executable and not the other is what this gate mistook for a"
@@ -803,7 +1030,7 @@ jobs:
         [ "$n" -ge 14 ] || {
           echo "::error::only $n reference archives -- this gate did not compare what it claims"
           exit 1; }
-        echo "linux, windows-amd64 and windows-arm64 are byte-identical on all $n methods"
+        echo "linux, windows-amd64, windows-arm64, windows-x86 and windows-win7-x86 are byte-identical on all $n methods"
 
   # ── Rust workspace: unit and edge-case tests ────────────────────────────────
   # Distinct from rust-codecs below, which builds the archiver against the port

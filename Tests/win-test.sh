@@ -90,6 +90,7 @@ read_le () {  # read_le <byte-offset> <length> -> decimal value
   echo "$value"
 }
 case "$(printf '0x%04x' "$(read_le $(( $(read_le 60 4) + 4 )) 2)")" in
+  0x014c) arch_name="x86 (32-bit)" ;;
   0x8664) arch_name="x86-64" ;;
   0xaa64) arch_name="ARM64"  ;;
   *)      arch_name="unrecognised PE machine" ;;

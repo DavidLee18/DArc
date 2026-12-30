@@ -177,10 +177,15 @@ as the SFX module: `darc a -sfx<path>` prepends it and it notices at runtime.
 There is no C to build: `rust/difftest` fetches it from a pin when a harness
 runs.
 
-Windows is a target flag, not a script:
-`cargo build --release --target x86_64-pc-windows-gnu …`, or
-`aarch64-pc-windows-gnullvm` (needs llvm-mingw, not Debian's). Both targets are
-in `rust-toolchain.toml`.
+Windows and 32-bit Linux are target flags, not scripts:
+`cargo build --release --target x86_64-pc-windows-gnu …`,
+`i686-pc-windows-gnu` (Windows 10+ 32-bit, needs `gcc-mingw-w64-i686`),
+`aarch64-pc-windows-gnullvm` (needs llvm-mingw, not Debian's), or
+`i686-unknown-linux-gnu` (needs `gcc-multilib g++-multilib`). All four are in
+`rust-toolchain.toml`. Windows 7 SP1+ 32-bit (`i686-win7-windows-gnu`) is
+tier-3 with no prebuilt `rust-std`, so it is built from the pinned toolchain's
+`rust-src` via `RUSTC_BOOTSTRAP=1 cargo build --release -Z build-std --target i686-win7-windows-gnu …`
+with linker/CC/AR configured in `/.cargo/config.toml`.
 
 `cargo` is mandatory. `rust/difftest/sevenz-check.sh` needs a `7z` binary.
 `--original` over HTTP is the default `url` feature; `--no-default-features`

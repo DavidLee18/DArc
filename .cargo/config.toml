@@ -30,3 +30,17 @@
 # where rustc already passes -static-libgcc and there is no libc++ dependency.
 [target.aarch64-pc-windows-gnullvm]
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]
+
+# Windows 7 SP1+ (32-bit, tier-3 target built via `-Z build-std`).
+#
+# The `cc` crate (used by zstd-sys and ring) does not recognise the tier-3
+# `i686-win7-windows-gnu` triple and falls back to the host compiler, compiling
+# C objects as ELF and failing at link time with unresolved ZSTD_* symbols.
+# Pinning the linker and CC/AR here keeps build.yml, release.yml and local
+# Linux cross-builds identical without duplicating env vars across workflows.
+[target.i686-win7-windows-gnu]
+linker = "i686-w64-mingw32-gcc"
+
+[env]
+CC_i686_win7_windows_gnu = "i686-w64-mingw32-gcc"
+AR_i686_win7_windows_gnu = "i686-w64-mingw32-ar"

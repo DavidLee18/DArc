@@ -40,12 +40,15 @@ fn main() {
     let os_define = if cfg!(target_os = "windows") { "-DFREEARC_WIN" } else { "-DFREEARC_UNIX" };
 
     // bindgen passes `--target=$TARGET` to clang, and libclang older than the
-    // llvm-mingw toolchain does not know the `gnullvm` environment: it reads
-    // `aarch64-pc-windows-gnullvm` as environment `gnu` plus version `llvm` and
-    // rejects it. The two differ in which linker and CRT the Rust side uses,
-    // not in anything a header sees, so clang is given the `-gnu` spelling.
-    // Last `--target` wins in the clang driver, so this overrides bindgen's.
-    let clang_target = env::var("TARGET").unwrap_or_default().replace("-gnullvm", "-gnu");
+    // llvm-mingw toolchain does not know the `gnullvm` environment or Rust's
+    // tier-3 `win7` vendor: it rejects them or parses them into the wrong ABI.
+    // Neither differs in anything a C header sees, so clang is given the
+    // standard `-pc-...-gnu` spelling. Last `--target` wins in the clang
+    // driver, so this overrides bindgen's.
+    let clang_target = env::var("TARGET")
+        .unwrap_or_default()
+        .replace("-gnullvm", "-gnu")
+        .replace("-win7-", "-pc-");
 
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
