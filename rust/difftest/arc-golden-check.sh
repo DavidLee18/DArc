@@ -617,6 +617,12 @@ run_refuse lzma-lp300    a --nodates -y -mlzma:lp300 "$A" .
 run_refuse lzma-pb5      a --nodates -y -mlzma:pb5 "$A" .
 run_refuse lzma2-lc9     a --nodates -y -mlzma2:lc9 "$A" .
 run_refuse lzma-dict-overflow a --nodates -y -mlzma:d5000000000 "$A" .
+run_refuse lc-below-min       a --nodates -y -m4 -lc512b "$A" .
+run_refuse ld-below-min       a --nodates -y -m4 -ld512b "$A" .
+run_refuse lc-above-max       a --nodates -y -m4 -lc1t "$A" .
+run_refuse ld-above-max       a --nodates -y -m4 -ld1t "$A" .
+run_refuse ppmd-mem-below-min a --nodates -y -mppmd:m512b "$A" .
+run_refuse ppmd-mem-above-max a --nodates -y -mppmd:m2048m "$A" .
 
 # ── extraction: a stored name that must never become a path ─────────────────
 #

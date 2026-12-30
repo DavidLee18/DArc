@@ -1097,20 +1097,10 @@ fn add(
     let climit: u64 = match parsed.arg("LimitCompMem", "--") {
         "--" | "-" if ram == 0 => u64::MAX,
         "--" => darc_arc::memlimit::parse_mem_with_percents(ram, "75%").unwrap_or(u64::MAX),
-        "-" => u64::MAX,
-        // An explicit percentage of an unknown quantity is refused rather than
-        // silently ignored -- the user asked for a limit and would not get one.
-        s if (s.ends_with('%') || s.ends_with('p')) && ram == 0 => {
-            eprintln!(
-                "ERROR: -lc{s}: this platform does not report physical memory, \
-                 so a percentage cannot be resolved. Give an explicit size."
-            );
-            return 2;
-        }
-        s => match darc_arc::memlimit::parse_mem_with_percents(ram, s) {
-            Some(v) => v,
-            None => {
-                eprintln!("ERROR: -lc{s}: not a memory size (N, Nb, Nk, Nm, Ng, N%)");
+        s => match darc_arc::memlimit::parse_mem_limit(ram, "-lc", s) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("ERROR: {msg}");
                 return 2;
             }
         },
@@ -1118,18 +1108,10 @@ fn add(
 
     let dlimit: u64 = match parsed.arg("LimitDecompMem", "--") {
         "--" => darc_arc::memlimit::ADD_DECOMPRESSION_LIMIT,
-        "-" => u64::MAX,
-        s if (s.ends_with('%') || s.ends_with('p')) && ram == 0 => {
-            eprintln!(
-                "ERROR: -ld{s}: this platform does not report physical memory, \
-                 so a percentage cannot be resolved. Give an explicit size."
-            );
-            return 2;
-        }
-        s => match darc_arc::memlimit::parse_mem_with_percents(ram, s) {
-            Some(v) => v,
-            None => {
-                eprintln!("ERROR: -ld{s}: not a memory size (N, Nb, Nk, Nm, Ng, N%)");
+        s => match darc_arc::memlimit::parse_mem_limit(ram, "-ld", s) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("ERROR: {msg}");
                 return 2;
             }
         },

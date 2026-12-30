@@ -603,10 +603,14 @@ fn set_ppmd_mem(p: &mut crate::method::PpmdParams, mem: u64) {
     if mem == 0 {
         return;
     }
-    let ratio = mem as f64 / f64::from(p.mem);
+    let clamped = mem.clamp(
+        u64::from(darc_codecs::ppmd::MIN_MEM),
+        u64::from(darc_codecs::ppmd::MAX_MEM),
+    );
+    let ratio = clamped as f64 / f64::from(p.mem);
     let delta = (ratio.ln() / 2f64.ln() * 4.0) as i32; // int() truncates toward zero
     p.order = (p.order + delta).clamp(2, 128);
-    p.mem = mem.min(u64::from(u32::MAX)) as u32;
+    p.mem = clamped as u32;
 }
 
 /// `LZP_METHOD::SetCompressionMem` (`C_LZP.cpp:88`).
@@ -840,17 +844,90 @@ pub fn parse_mem_with_percents(memory: u64, s: &str) -> Option<u64> {
         .next()
         .map(|c| c.to_ascii_lowercase())
     {
-        Some('%') | Some('p') => Some(memory.saturating_mul(n) / 100),
+        Some('%') | Some('p') => memory.checked_mul(n).map(|v| v / 100),
         Some('b') => Some(n),
-        Some('k') => Some(n.saturating_mul(KB)),
+        Some('k') => n.checked_mul(KB),
         // The default specifier, and the explicit spelling of it.
-        None | Some('m') => Some(n.saturating_mul(MB)),
-        Some('g') => Some(n.saturating_mul(1024 * MB)),
-        Some('t') => Some(n.saturating_mul(1024 * 1024 * MB)),
+        None | Some('m') => n.checked_mul(MB),
+        Some('g') => n.checked_mul(1024 * MB),
+        Some('t') => n.checked_mul(1024 * 1024 * MB),
         // `2 ^ readI digits`, in bytes. 64 and up cannot be represented.
         Some('^') => (n < 64).then(|| 1u64 << n),
         Some(_) => None,
     }
+}
+
+/// Minimum explicit `-lc` / `-ld` memory limit (1 MiB).
+///
+/// Deliberate divergence from the reference: `-lc512b` (or `-lc0`) used to
+/// pass through to PPMd's suballocator, where the C reference corrupts its
+/// heap and the Rust port panicked in `ppmd/model.rs`. 1 MiB is the smallest
+/// budget every shipped codec can run in (and keeps `-ld1m` valid for LZ4 and
+/// LZMA's warning path).
+pub const MIN_MEM_LIMIT: u64 = MB;
+
+/// Maximum explicit `-lc` / `-ld` memory limit.
+///
+/// 4 GiB on 32-bit targets (the full 32-bit address space and `physical_memory`
+/// cap) and 64 GiB on 64-bit targets (above the largest LZMA compression
+/// footprint, while rejecting absurd or overflowing values like `-lc1t` or
+/// `-lc63^` instead of saturating to `u64::MAX` / unlimited).
+#[cfg(target_pointer_width = "32")]
+pub const MAX_MEM_LIMIT: u64 = 4 * 1024 * MB;
+#[cfg(not(target_pointer_width = "32"))]
+pub const MAX_MEM_LIMIT: u64 = 64 * 1024 * MB;
+
+/// Parse and range-check an explicit `-lc` or `-ld` option value.
+///
+/// `"-"` means unlimited (`u64::MAX`). Explicit sizes and percentages are
+/// rejected cleanly when outside `MIN_MEM_LIMIT..=MAX_MEM_LIMIT`, when a
+/// percentage is outside `1..=100%` or `ram == 0`, or when the unit
+/// multiplication overflows `u64`.
+pub fn parse_mem_limit(ram: u64, flag: &str, spec: &str) -> Result<u64, String> {
+    if spec == "-" {
+        return Ok(u64::MAX);
+    }
+    let digits_len = spec.bytes().take_while(u8::is_ascii_digit).count();
+    let suffix = spec[digits_len..]
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_lowercase());
+    if matches!(suffix, Some('%') | Some('p')) {
+        if ram == 0 {
+            return Err(format!(
+                "{flag}{spec}: this platform does not report physical memory, \
+                 so a percentage cannot be resolved. Give an explicit size."
+            ));
+        }
+        let pct: u64 = spec[..digits_len].parse().map_err(|_| {
+            format!("{flag}{spec}: not a memory size (N, Nb, Nk, Nm, Ng, Nt, N^, N%, -)")
+        })?;
+        if pct == 0 || pct > 100 {
+            return Err(format!(
+                "{flag}{spec}: percentage must be between 1% and 100%"
+            ));
+        }
+    }
+    let v = match parse_mem_with_percents(ram, spec) {
+        Some(v) => v,
+        None => {
+            return Err(format!(
+                "{flag}{spec}: not a memory size (N, Nb, Nk, Nm, Ng, Nt, N^, N%, -)"
+            ));
+        }
+    };
+    if v < MIN_MEM_LIMIT {
+        return Err(format!(
+            "{flag}{spec}: memory limit is below the minimum of 1mb"
+        ));
+    }
+    if v > MAX_MEM_LIMIT {
+        return Err(format!(
+            "{flag}{spec}: memory limit exceeds the maximum of {}gb",
+            MAX_MEM_LIMIT / (1024 * MB)
+        ));
+    }
+    Ok(v)
 }
 
 /// `GetCompressionMem` — what each method needs to PACK, from `C_*.h`.
@@ -1429,5 +1506,79 @@ mod lzma2_and_lc_tests {
         assert_eq!(parse_mem_with_percents(0, "64^"), None);
     }
 
-}
+    /// Multiplying by a unit must overflow to `None`, never saturate to
+    /// `u64::MAX` (which `-lc` / `-ld` treat as unlimited).
+    #[test]
+    fn unit_overflow_returns_none_not_unlimited() {
+        assert_eq!(parse_mem_with_percents(0, "99999999999999t"), None);
+        assert_eq!(parse_mem_with_percents(0, "999999999999999g"), None);
+        assert_eq!(parse_mem_with_percents(u64::MAX, "2%"), None);
+    }
 
+    /// Explicit `-lc` / `-ld` values must stay within `MIN_MEM_LIMIT..=MAX_MEM_LIMIT`,
+    /// while `"-"` remains unlimited.
+    #[test]
+    fn parse_mem_limit_enforces_min_and_max_bounds() {
+        let ram = 4 * 1024 * MB;
+        assert_eq!(parse_mem_limit(ram, "-lc", "-"), Ok(u64::MAX));
+        assert_eq!(parse_mem_limit(ram, "-lc", "1m"), Ok(MIN_MEM_LIMIT));
+        assert_eq!(parse_mem_limit(ram, "-lc", "8"), Ok(8 * MB));
+        assert_eq!(parse_mem_limit(ram, "-lc", "512"), Ok(512 * MB));
+        let max_gb = format!("{}g", MAX_MEM_LIMIT / (1024 * MB));
+        assert_eq!(parse_mem_limit(ram, "-lc", &max_gb), Ok(MAX_MEM_LIMIT));
+        assert_eq!(parse_mem_limit(ram, "-lc", "75%"), Ok(3 * 1024 * MB));
+        assert_eq!(parse_mem_limit(ram, "-ld", "75P"), Ok(3 * 1024 * MB));
+        assert_eq!(parse_mem_limit(ram, "-lc", "100%"), Ok(ram));
+
+        // Below minimum (1 MiB).
+        for bad in ["0", "0b", "512b", "1023k", "8^"] {
+            let err = parse_mem_limit(ram, "-lc", bad).expect_err(bad);
+            assert!(err.contains("minimum"), "{bad}: {err}");
+        }
+        // Above maximum (4 GiB on 32-bit, 64 GiB on 64-bit).
+        for bad in ["1t", "63^"] {
+            let err = parse_mem_limit(ram, "-ld", bad).expect_err(bad);
+            assert!(err.contains("maximum"), "{bad}: {err}");
+        }
+        let over_max = format!("{}g", MAX_MEM_LIMIT / (1024 * MB) + 1);
+        let err = parse_mem_limit(ram, "-lc", &over_max).expect_err("over max");
+        assert!(err.contains("maximum"), "{over_max}: {err}");
+
+        // Percentage edge cases: out of 1..=100%, or unknown RAM.
+        for bad in ["0%", "101%", "0p", "150P"] {
+            let err = parse_mem_limit(ram, "-lc", bad).expect_err(bad);
+            assert!(err.contains("percentage"), "{bad}: {err}");
+        }
+        for bad in ["75%", "75P"] {
+            let err = parse_mem_limit(0, "-lc", bad).expect_err(bad);
+            assert!(err.contains("physical memory"), "{bad}: {err}");
+        }
+        // Percentage resolving below 1 MiB (e.g., 1% of 64 MiB = 640 KiB).
+        let err = parse_mem_limit(64 * MB, "-lc", "1%").expect_err("1% of 64m");
+        assert!(err.contains("minimum"), "{err}");
+
+        // Syntax / overflow errors.
+        for bad in ["", "abc", "8x", "64^", "99999999999999t"] {
+            let err = parse_mem_limit(ram, "-lc", bad).expect_err(bad);
+            assert!(err.contains("not a memory size"), "{bad}: {err}");
+        }
+    }
+
+    /// `set_ppmd_mem` must keep `p.mem` inside `MIN_MEM..=MAX_MEM` even if
+    /// called directly with a tiny or huge limit.
+    #[test]
+    fn set_ppmd_mem_clamps_to_valid_range() {
+        let mut lo = m("ppmd");
+        assert!(set_compression_mem(&mut lo, 512));
+        let Method::Ppmd(p) = lo else {
+            panic!("expected ppmd");
+        };
+        assert_eq!(p.mem, darc_codecs::ppmd::MIN_MEM);
+        let mut hi = m("ppmd");
+        assert!(set_compression_mem(&mut hi, 8 * 1024 * MB));
+        let Method::Ppmd(p) = hi else {
+            panic!("expected ppmd");
+        };
+        assert_eq!(p.mem, darc_codecs::ppmd::MAX_MEM);
+    }
+}
