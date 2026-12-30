@@ -288,7 +288,7 @@ jobs:
           desc=$(file -b "$f")
           echo "$f: $desc"
           case "$desc" in
-            *32-bit*80386*) ;;
+            *32-bit*80386*|*32-bit*i386*) ;;
             *) echo "::error::not a 32-bit x86 ELF binary: $desc"; exit 1 ;;
           esac
           echo "binary verified: $(wc -c < "$f") bytes"
@@ -534,7 +534,7 @@ jobs:
           desc=$(file -b "$f")
           echo "$f: $desc"
           case "$desc" in
-            *PE32\ executable*80386*) ;;
+            *PE32\ executable*80386*|*PE32\ executable*i386*) ;;
             *) echo "::error::not a 32-bit x86 PE image: $desc"; exit 1 ;;
           esac
           imports=$(i686-w64-mingw32-objdump -p "$f" | grep -i "DLL Name" || true)

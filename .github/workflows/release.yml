@@ -135,7 +135,7 @@ jobs:
             desc=$(file -b "$f")
             echo "$f: $desc"
             case "$desc" in
-              *32-bit*80386*) ;;
+              *32-bit*80386*|*32-bit*i386*) ;;
               *) echo "::error::not a 32-bit x86 ELF binary: $desc"; exit 1 ;;
             esac
           done
@@ -311,7 +311,7 @@ jobs:
           echo "$f: $desc"
           case "${{ matrix.arch }}:$desc" in
             x86_64:*x86-64*|x86_64:*x86_64*)      ;;
-            i686:*PE32\ executable*80386*)        ;;
+            i686:*PE32\ executable*80386*|i686:*PE32\ executable*i386*) ;;
             aarch64:*Aarch64*|aarch64:*ARM64*|aarch64:*aarch64*) ;;
             *) echo "::error::${{ matrix.arch }} build produced: $desc"; exit 1 ;;
           esac
