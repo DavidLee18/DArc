@@ -10,8 +10,7 @@
 //! exits 2 rather than pretending — a silent no-op on `arc a` would look like
 //! a successful archive.
 
-use darc_arc::{archive, crc, decompress, directory::Entry, extract::Layout, options};
-use rayon::prelude::*;
+use darc_arc::{archive, crc, directory::Entry, extract::Layout, options};
 use std::io::Write;
 
 /// The command list, and enough of the option surface to be usable.
@@ -373,17 +372,12 @@ fn main() {
         "recovery", "volume", "sfx", "autorun", "noarcext", "charset", "original", "overwrite",
         "keepbroken", "keeptime", "timetolast", "test", "autogenerate",
         "pause-before-exit", "queue", "pretest", "logfile", "proxy", "bypass",
-        "type", "dirmethod", "adddir", "nodata", "crconly", "LimitDecompMem", "nodir", "LimitCompMem", "sort", "config", "env", "workdir", "create-in-workdir", "save-bad-ranges", "BrokenArchive",
+        "type", "dirmethod", "adddir", "nodata", "crconly", "LimitDecompMem", "nodir", "LimitCompMem", "sort", "config", "env", "workdir", "create-in-workdir", "save-bad-ranges", "BrokenArchive", "cache",
         // Accepted and deliberately ignored: UI only.
         "yes", "indicator", "display",
-        // Accepted and deliberately ignored: these change SPEED or a Windows
-        // file attribute, never a byte of the archive nor which files go in
-        // it, so honouring them by doing nothing is honest rather than a
-        // silent no-op. --cache sizes a read-ahead buffer this port does not
-        // have (it builds the archive in memory); -ac/-ao are the Windows
-        // Archive attribute, which does not exist on the platforms this is
-        // gated on.
-        "cache", "ClearArchiveBit", "SelectArchiveBit",
+        // Accepted and deliberately ignored: -ac/-ao are the Windows Archive
+        // attribute, which does not exist on the platforms this is gated on.
+        "ClearArchiveBit", "SelectArchiveBit",
     ];
     let unimplemented: Vec<&str> = parsed
         .options
@@ -655,16 +649,21 @@ fn main() {
             darc_arc::extract::list(&command, &info, &selected)
         }
         "t" | "x" | "e" => {
-            let info = open_existing();
-            let selected: Vec<Entry> =
-                info.entries.iter().filter(|e| selects(e)).cloned().collect();
-            let data = match archive::open(path) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
+            let ram = darc_arc::memlimit::physical_memory();
+            let cache_budget = match darc_arc::pipe::resolve_cache_bytes(
+                ram,
+                0,
+                parsed.arg("cache", "--"),
+            ) {
+                Ok(b) => b,
+                Err(msg) => {
+                    eprintln!("ERROR: {msg}");
                     bail(2);
                 }
             };
+            let info = open_existing();
+            let selected: Vec<Entry> =
+                info.entries.iter().filter(|e| selects(e)).cloned().collect();
             let extracting = command != "t";
             // Testing writes nothing, so it has nothing to overwrite.
             let skip = match extracting {
@@ -680,7 +679,17 @@ fn main() {
                 }
                 false => std::collections::HashSet::new(),
             };
-            darc_arc::extract::run_blocks(&info, &data, &layout, extracting, &pw, &selected, &skip, parsed.flag("keepbroken"))
+            darc_arc::extract::run_blocks_from_file(
+                &info,
+                path,
+                &layout,
+                extracting,
+                &pw,
+                &selected,
+                &skip,
+                parsed.flag("keepbroken"),
+                cache_budget,
+            )
         }
         // One function: every one of these is `runArchiveAdd` with a different
         // archive filter and a different source of files (Arc.hs:122-131).
@@ -727,32 +736,32 @@ fn main() {
                 }
             }
             let mut entries: Vec<Entry> = Vec::new();
-            let mut bodies: Vec<Vec<u8>> = Vec::new();
+            let mut sources_by_name: std::collections::HashMap<
+                String,
+                darc_arc::filetype::FileDataSource,
+            > = std::collections::HashMap::new();
             for (stored, disk, is_dir) in &found {
                 if *is_dir {
                     continue;
                 }
-                let body = std::fs::read(disk).unwrap_or_default();
+                let size = std::fs::symlink_metadata(disk).map(|m| m.len()).unwrap_or(0);
                 entries.push(Entry {
                     stored_name: stored.clone(),
-                    size: body.len() as u64,
+                    size,
                     time: 0,
                     is_dir: false,
                     crc: 0,
                     block: 0,
                     pos_in_block: 0,
                 });
-                bodies.push(body);
+                sources_by_name.insert(
+                    stored.clone(),
+                    darc_arc::filetype::FileDataSource(disk.clone()),
+                );
             }
             let groups = load_groups(&parsed);
             entries = darc_arc::sort::sort_files("gerpn", &groups, &entries);
-            // Re-associate the bodies after sorting.
-            let by_name: std::collections::HashMap<&str, &Vec<u8>> = found
-                .iter()
-                .filter(|(_, _, d)| !*d)
-                .map(|(n, _, _)| n.as_str())
-                .zip(bodies.iter())
-                .collect();
+            let empty_slice: &[u8] = &[];
             // `getDefaultType` from the groups file. This was a hardcoded
             // "$binary", which made `$wav`/`$bmp` unreachable and left the
             // multimedia branch in filetype::classify dead.
@@ -763,11 +772,18 @@ fn main() {
             let cands: Vec<darc_arc::filetype::Candidate<'_>> = entries
                 .iter()
                 .zip(types.iter())
-                .map(|(e, ty)| darc_arc::filetype::Candidate {
-                    stored_name: &e.stored_name,
-                    size: e.size,
-                    data: by_name.get(e.stored_name.as_str()).map(|v| v.as_slice()).unwrap_or(&[]),
-                    default_type: ty,
+                .map(|(e, ty)| {
+                    let source: &dyn darc_arc::filetype::DataSource =
+                        match sources_by_name.get(&e.stored_name) {
+                            Some(s) => s,
+                            None => &empty_slice,
+                        };
+                    darc_arc::filetype::Candidate {
+                        stored_name: &e.stored_name,
+                        size: e.size,
+                        source,
+                        default_type: ty,
+                    }
                 })
                 .collect();
             let names: Vec<String> =
@@ -1177,6 +1193,17 @@ fn add(
         eprintln!("ERROR: -m{method} expanded to nothing");
         return 2;
     }
+    let cache_budget = match darc_arc::pipe::resolve_cache_bytes(
+        ram,
+        max_compression_mem(&decoded),
+        parsed.arg("cache", "--"),
+    ) {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("ERROR: {msg}");
+            return 2;
+        }
+    };
     // `.$ setDictionary dictionary` (Cmdline.hs:338). -md SETS the dictionary,
     // overriding whatever the chain said: measured, `-mlzma:1m -md64m` writes
     // exactly what `-mlzma:64m` writes, and `-mlzma:64m -md1m` exactly what
@@ -1535,7 +1562,7 @@ fn add(
     // include the size, so it cannot run before the scan is complete.
     let mut dir_entries: Vec<Entry> = Vec::new();
     let mut file_entries: Vec<Entry> = Vec::new();
-    let mut contents: std::collections::HashMap<String, Vec<u8>> =
+    let mut disk_paths: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
     // Size and mtime AS SCANNED, for `checkThatFileWasNotChanged` under -d/-df.
     // Re-statting at deletion time would compare the file against itself and
@@ -1594,33 +1621,27 @@ fn add(
             });
             continue;
         }
-        let body = match std::fs::read(disk) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("ERROR: {}: {e}", disk.display());
-                return 2;
-            }
-        };
+        // Check readability up front without loading the file into RAM. Bytes
+        // and CRC32 are streamed directly into the compression pipeline below.
+        if let Err(e) = std::fs::File::open(disk) {
+            eprintln!("ERROR: {}: {e}", disk.display());
+            return 2;
+        }
+        let size = meta.len();
         // The REAL mtime, not the `--nodates` zero: the check compares against
         // what the filesystem will report later, not against what was stored.
-        scanned.insert(disk.clone(), (body.len() as u64, mtime(&meta)));
+        scanned.insert(disk.clone(), (size, mtime(&meta)));
         file_entries.push(Entry {
             stored_name: stored.clone(),
-            size: body.len() as u64,
+            size,
             time,
             is_dir: false,
-            // `fake` does not READ the files (ArcvProcessRead.hs:139), so its
-            // entries carry a zero CRC; `crc` reads them and records the real
-            // one. Both store no data. Verified against the reference: -mfake
-            // lists every file with 00000000, -mcrc with its true CRC32.
-            crc: match zero_crc {
-                true => 0,
-                false => crc::calc(&body),
-            },
+            // Filled while streaming during compression (stays 0 for `-mfake`).
+            crc: 0,
             block: 0,
             pos_in_block: 0,
         });
-        contents.insert(stored.clone(), body);
+        disk_paths.insert(stored.clone(), disk.clone());
     }
 
     // `sortFiles command diskfiles` (ArcCreate.hs:114) -- the DISK files, and
@@ -1634,10 +1655,6 @@ fn add(
     // preserves existing solid blocks under --keep-original
     // (ArhiveFileList.hs:297) -- so the merged list is packed exactly as a
     // fresh one would be.
-    // What the OUTPUT archive inherits from the input: the comment and the lock
-    // are copied by default, so `arc u` on a commented archive keeps the
-    // comment. Missing this was a real bug -- an update quietly shortened the
-    // archive by exactly the comment's length.
     let mut old_comment = String::new();
     let mut old_locked = false;
     let mut old_recovery = String::new();
@@ -1646,53 +1663,17 @@ fn add(
     // Where each archive-origin file came from: (which input archive, which of
     // its blocks, position within that block). Captured before `pos_in_block` is
     // overwritten for the OUTPUT archive, which is the only chance to know it.
-    //
-    // The archive index exists for `j`: block numbers are local to the archive
-    // that carried them, so two inputs both have a block 0.
     let mut source_of: std::collections::HashMap<String, (usize, usize, u64)> =
         std::collections::HashMap::new();
-    let mut sources: Vec<(archive::ArchiveInfo, Vec<u8>)> = Vec::new();
+    let mut sources: Vec<(archive::ArchiveInfo, std::path::PathBuf)> = Vec::new();
 
-    // `opt_recompress` and `opt_keep_original` (Cmdline.hs:372-378).
-    //
-    // A copying command RECOMPRESSES only when it was told to — by `-m`,
-    // `--nodata`, `--crconly` or `--recompress`. Otherwise it keeps the input's
-    // own compression, which is why `arc ch x.arc` with no options is nearly
-    // free and `arc ch -m0 x.arc` repacks everything.
-    //
-    // Missing this made `arc d` without `-m` write a different archive from the
-    // reference's: 279 bytes against 249 on a three-block test, because the port
-    // repacked with the -m4 default what the reference had copied.
     let is_copying = copying;
-    // `mainMethod > ""` -- a bare `-m` with no value does NOT count as given,
-    // so it does not force a recompress.
     let method_given = !parsed.arg("method", "").is_empty();
     let recompress = parsed.flag("recompress") || (is_copying && method_given);
     let keep_original = parsed.flag("append") || (is_copying && !recompress);
 
-    // `j` joins archives: every extra name on the command line is an INPUT
-    // archive whose files are added, with `cmd_archive_filter = const True`
-    // (Arc.hs:200). The filespecs are archive names, not file patterns.
     let joining = command == "j";
 
-    // The input archive is read whenever there IS one. The condition used to
-    // exclude `UpdateType::Add`, and that was simply wrong: `arc a` on an
-    // existing archive ADDS to it. Excluding it meant the old archive was never
-    // read, so `main_list` was empty, and `joinlist::merge`'s "if one of the
-    // lists is empty, return the other" arm returned the disk list alone --
-    // `darc a x.arc b.txt` on an archive holding `a.txt` wrote an archive
-    // holding `b.txt`, silently destroying the rest of it along with the
-    // comment, the lock and any SFX stub.
-    //
-    // Measured against the oracle, same corpus: the reference's `a` onto an
-    // existing archive lists both files, the port's listed one. Nothing else
-    // was wrong -- `merge` already implements Add correctly, taking the disk
-    // file where the names collide and keeping the archive's where they do not.
-    // It was never reached.
-    //
-    // Why it survived: `arc-update-check.sh` exercises `u`, `f` and `--sync`
-    // against an existing archive, and plain `a` only ever against a fresh
-    // name. A case for it is added there.
     if std::path::Path::new(archive_name).exists() {
         let info = match archive::read_info(std::path::Path::new(archive_name), pw) {
             Ok(i) => i,
@@ -1701,9 +1682,6 @@ fn add(
                 return 2;
             }
         };
-        // `abort_on_locked_archive` (ArcCreate.hs:84). A locked archive refuses
-        // every modifying command, including the one that would unlock it --
-        // that is the point of the lock.
         if info.footer.locked {
             eprintln!("ERROR: can't modify archive locked with -k");
             return 2;
@@ -1712,29 +1690,21 @@ fn add(
         old_locked = info.footer.locked;
         old_recovery = info.footer.recovery.clone();
         old_autorun = info.footer.autorun.clone();
-        let data = match archive::open(std::path::Path::new(archive_name)) {
-            Ok(d) => d,
+        old_sfx = match read_prefix_from_file(
+            std::path::Path::new(archive_name),
+            info.footer.sfx_size,
+        ) {
+            Ok(s) => s,
             Err(e) => {
                 eprintln!("ERROR: {e}");
                 return 2;
             }
         };
-        // `archiveCopyData oldArchive 0 oldSFXSize archive` -- the default is
-        // to carry the input archive's SFX stub across.
-        old_sfx = data.get(..info.footer.sfx_size as usize).unwrap_or(&[]).to_vec();
         let full_names = parsed.flag("fullnames");
         let main: Vec<darc_arc::joinlist::Candidate> = info
             .entries
             .iter()
-            // The archive filter, `setArcFilter` (Arc.hs:211-213). Three shapes:
-            // `d` keeps what the filespecs do NOT match, the copy commands keep
-            // what they DO, and for a/u/f/j the filespecs select disk files or
-            // archive names rather than archive members, so everything is kept.
             .filter(|e| {
-                // `fullFileFilter` = the filespec match AND opt_file_filter
-                // (Arc.hs:255). `d` negates the whole conjunction, so a file
-                // the filters exclude is NOT deleted even when its name matches
-                // the filespec -- the command was never allowed to see it.
                 let full = darc_arc::sort::match_filespecs(
                     &specs,
                     &e.stored_name,
@@ -1743,9 +1713,6 @@ fn add(
                 match (deleting, keeps_matching) {
                     (true, _) => !full,
                     (false, true) => full,
-                    // a/u/f/j: `cmd_archive_filter = const True`. The filespecs
-                    // select DISK files for these, so the archive's own entries
-                    // come along whatever they are called.
                     (false, false) => true,
                 }
             })
@@ -1755,25 +1722,14 @@ fn add(
                 archive: 0,
             })
             .collect();
-        sources.push((info, data));
+        sources.push((info, std::path::PathBuf::from(archive_name)));
 
-        // `added_list = concatMap arcDirectory added_archives ++ map DiskFile
-        // added_diskfiles` (ArhiveFileList.hs:157). The extra archives named by
-        // `j` contribute to the ADDED side, ahead of any disk files, and their
-        // entries are archive-origin like the main one's.
         let mut added: Vec<darc_arc::joinlist::Candidate> = Vec::new();
         if joining {
             for name in &specs {
                 let path = std::path::Path::new(name);
                 let extra = match archive::read_info(path, pw) {
                     Ok(i) => i,
-                    Err(e) => {
-                        eprintln!("ERROR: {name}: {e}");
-                        return 2;
-                    }
-                };
-                let extra_data = match archive::open(path) {
-                    Ok(d) => d,
                     Err(e) => {
                         eprintln!("ERROR: {name}: {e}");
                         return 2;
@@ -1787,7 +1743,7 @@ fn add(
                         archive: idx,
                     });
                 }
-                sources.push((extra, extra_data));
+                sources.push((extra, path.to_path_buf()));
             }
         }
         for e in dir_entries.iter().chain(file_entries.iter()) {
@@ -1797,15 +1753,6 @@ fn add(
                 archive: 0,
             });
         }
-        // `mergeFilelists sort_order`, not a concatenation. Only the DISK files
-        // were sorted (ArcCreate.hs:114); the archive's own keep their ARCHIVE
-        // order, and the two sorted lists are interleaved.
-        //
-        // Sorting the merged list instead is wrong whenever the archive was not
-        // written in sorted order -- which is exactly what `-s-` produces, since
-        // per-file blocks set sort_order to "". `ch -m1` on such an archive then
-        // packed the block's files in a different order and compressed to 96
-        // bytes where the reference got 100.
         let merged = darc_arc::joinlist::join_lists(
             &main,
             &added,
@@ -1821,7 +1768,6 @@ fn add(
                 )
             },
         );
-        // Pull the bytes of everything that came from the archive.
         dir_entries.clear();
         file_entries.clear();
         for c in merged {
@@ -1830,22 +1776,6 @@ fn add(
                     c.entry.stored_name.clone(),
                     (c.archive, c.entry.block, c.entry.pos_in_block),
                 );
-                let (src_info, src_data) = match sources.get(c.archive) {
-                    Some(s) => s,
-                    None => {
-                        eprintln!("ERROR: internal: no input archive {}", c.archive);
-                        return 2;
-                    }
-                };
-                match archive::read_entry(src_data, src_info, &c.entry, pw) {
-                    Ok(body) => {
-                        contents.insert(c.entry.stored_name.clone(), body);
-                    }
-                    Err(e) => {
-                        eprintln!("ERROR: {}: {e}", c.entry.stored_name);
-                        return 2;
-                    }
-                }
             }
             if c.entry.is_dir {
                 dir_entries.push(c.entry);
@@ -1855,24 +1785,10 @@ fn add(
         }
     }
 
-
-    // `partition isCompressedFile files` then `groupOn cfArcBlock`
-    // (ArhiveFileList.hs:292-298). Under keep_original the files that came from
-    // an archive are pulled OUT of the type split and grouped by the block they
-    // came from -- consecutively, which is well defined because only the DISK
-    // files are sorted (ArcCreate.hs:114) and the merge leaves archive files in
-    // archive order, so a block's members stay adjacent.
-    //
-    // `groupOn`, not `sort_and_groupOn`: two runs of the same block separated by
-    // a file from another block would be two groups, and neither would be a
-    // whole block. That is the behaviour, not an accident of this port.
     let mut kept_groups: Vec<Vec<Entry>> = Vec::new();
     if keep_original {
         let mut rest: Vec<Entry> = Vec::new();
         let mut current: Vec<Entry> = Vec::new();
-        // Keyed by (archive, block): under `j` two inputs both have a block 0,
-        // and merging their files into one group would produce a "whole block"
-        // that is nothing of the sort.
         let mut current_block: Option<(usize, usize)> = None;
         for e in file_entries.drain(..) {
             match source_of.get(&e.stored_name).copied() {
@@ -1892,35 +1808,9 @@ fn add(
         file_entries = rest;
     }
 
-    let mut data = Vec::new();
-    // `block` is assigned when the blocks are actually written, below: the
-    // directories block may or may not exist, so the first data block's index
-    // is not known here.
-    for e in &mut file_entries {
-        e.pos_in_block = data.len() as u64;
-        match contents.get(&e.stored_name) {
-            Some(body) => data.extend_from_slice(body),
-            None => {}
-        }
-    }
-
-    // `splitFileTypes` (ArhiveFileList.hs:459) has TWO paths, and which one
-    // runs is `quick_and_dirty`:
-    //
-    //   quick_and_dirty -> partitionList by cfType, the type the groups file
-    //                      assigns. No probing.
-    //   otherwise       -> split by extension and 2 MB, then probe each group.
-    //
-    // This used to be `chains.len() > 1`, which is neither clause. It happened
-    // to agree because the cases where it differs need `-ma`, which was
-    // refused -- so the approximation was unreachable rather than right.
     let detect = darc_arc::methodtable::detect_level(&mopts.autodetect, &method);
     let quick = darc_arc::methodtable::quick_and_dirty(detect, &type_names);
     let type_groups: Vec<(usize, Vec<usize>)> = if chains.len() > 1 && quick {
-        // `cfType` -- the RAW groups-file type mapped to its index in the
-        // compressor list, 0 when the list has no such entry. Not
-        // `default_type`: that substitutes $binary for the detector's benefit,
-        // and there is no detector on this path.
         let split: Vec<(usize, Vec<usize>)> = file_entries
             .iter()
             .enumerate()
@@ -1929,41 +1819,40 @@ fn add(
                 (type_names.iter().position(|t| *t == raw).unwrap_or(0), vec![i])
             })
             .collect();
-        // Through `merge_by_type`, the same as the detection path -- which
-        // orders the blocks by their CHAIN STRING, not by type index and not
-        // by first appearance. For -m5 that is dict… < rep… < tta, so the
-        // $text block precedes the default one even though $text is type 2.
-        //
-        // Two hand-rolled orderings were tried here first and both wrote a
-        // different archive: type-index order (which is what `zip [0..]`
-        // looks like it means) failed on the solid case, and first-appearance
-        // order failed on `-s-`, where the sorted list starts with a binary
-        // file. Reusing the function that was already gated is what fixed it.
         darc_arc::filetype::merge_by_type(&split, |t| chains[t].clone())
     } else if chains.len() > 1 {
-        // getDefaultType: an autodetectable type becomes $binary so the
-        // detector decides it, and darc.groups supplies everything else --
-        // which is what makes $wav and $bmp reachable at all.
         let types: Vec<String> =
             file_entries.iter().map(|e| groups.default_type(&e.stored_name, &type_names)).collect();
+        let probe_ctx = EntryProbeCtx {
+            disk_paths: &disk_paths,
+            source_of: &source_of,
+            sources: &sources,
+            pw,
+            cache_budget,
+            block_cache: std::cell::RefCell::new(None),
+        };
+        let probes: Vec<OneEntryProbe<'_>> = file_entries
+            .iter()
+            .map(|e| OneEntryProbe {
+                ctx: &probe_ctx,
+                stored_name: &e.stored_name,
+                size: e.size,
+            })
+            .collect();
         let cands: Vec<darc_arc::filetype::Candidate<'_>> = file_entries
             .iter()
             .zip(types.iter())
-            .map(|(e, ty)| darc_arc::filetype::Candidate {
+            .zip(probes.iter())
+            .map(|((e, ty), probe)| darc_arc::filetype::Candidate {
                 stored_name: &e.stored_name,
                 size: e.size,
-                data: contents.get(&e.stored_name).map(Vec::as_slice).unwrap_or(&[]),
+                source: probe,
                 default_type: ty,
             })
             .collect();
         let split = darc_arc::filetype::split_file_types(&cands, &type_names, detect);
         darc_arc::filetype::merge_by_type(&split, |t| chains[t].clone())
     } else if file_entries.is_empty() {
-        // No files means no data block. `concatMap splitOneType (splitByType …)`
-        // over an empty list produces nothing, the same way the directories
-        // block is omitted when there are no directories. `arc d *.txt` on an
-        // -m0 archive leaves only directories, and an empty block made it one
-        // byte longer than the reference's.
         Vec::new()
     } else {
         vec![(0, (0..file_entries.len()).collect())]
@@ -2018,48 +1907,19 @@ fn add(
             }
         }
     }
-    let mut w = darc_arc::writer::Writer::with_encryption(
-        algorithm,
-        pw.data.clone(),
-        pw.headers.clone(),
-    );
-    // `orig_dir_compressor = findReqArg o "dirmethod" defaultDirCompressor`
-    // (Cmdline.hs:118), where `defaultDirCompressor = thd3 grouping |||
-    // aDEFAULT_DIR_COMPRESSION` (:117): three of the -s presets force an
-    // UNCOMPRESSED directory, and -dm REPLACES whatever the preset chose. All
-    // of this is archive-visible -- measured on the reference, `-dm0`,
-    // `-dmlzma` and `-dmtor` each produce a different archive.
     let dir_method = match parsed.arg("dirmethod", "") {
         "" => solid.dir_method.clone(),
         m => m.to_string(),
     };
-    // Even with no -dm and no preset, the writer's DEFAULT directory chain
-    // (`lzma:1mb:mf=BT4`) is subject to -lc -- so the limit has to be applied
-    // whether or not the user named a directory method. Skipping the empty
-    // case left the default unlimited and was why the first fix changed
-    // nothing.
     let dir_method = match dir_method.is_empty() {
         false => dir_method,
         true => darc_arc::writer::Writer::dir_compressor().join("+"),
     };
+    let mut dir_comp: Option<Vec<String>> = None;
     if !dir_method.is_empty() {
         let decoded = darc_arc::methodtable::decode_method(&dir_method);
         match decoded.first() {
-            // The LAST method of the chain, not the whole chain. Measured
-            // against the reference: `-dm4` decodes to
-            // `rep:96mb+exe+delta+4x4:b16mb:lzma:...` and the reference writes
-            // the directory with `4x4:b16mb:lzma:...` alone -- the
-            // preprocessing filters are dropped, which is sensible on a small
-            // structured block and is not something the chain itself says.
-            // Named methods were unaffected because their chains are one
-            // element long, which is exactly why this went unnoticed.
             Some((_, chain)) => match chain.last() {
-                // The DIRECTORY compressor is subject to -lc as well.
-                // Measured: `-mlzma:64m -lc8m` writes the directory with
-                // `lzma:190650b`, which is (8mb - 6mb) / 11 -- the same
-                // formula the data chain gets -- where an unlimited port keeps
-                // `lzma:1mb`. Nothing in Cmdline.hs's dirCompressor pipeline
-                // says so; only the archives do.
                 Some(last) => {
                     let limited = match darc_arc::method::Method::parse(last) {
                         Some(mut m) => {
@@ -2073,7 +1933,7 @@ fn add(
                         }
                         None => last.clone(),
                     };
-                    w.set_dir_compressor(vec![limited]);
+                    dir_comp = Some(vec![limited]);
                 }
                 None => {
                     eprintln!("ERROR: -dm{dir_method}: expanded to an empty chain");
@@ -2086,36 +1946,20 @@ fn add(
             }
         }
     }
-    // `writeSFX` (ArcCreate.hs:323), and the `s…` command is `ch -sfx…`
-    // (Cmdline.hs:166) -- its suffix is the module name.
-    //
-    //   -sfx-      drop the stub the input archive had
-    //   -sfx--     copy it across (the default)
-    //   -sfxNAME   prepend the named module file
-    //
-    // A bare `-sfx` means aDEFAULT_SFX, "freearc.sfx", which the reference
-    // looks up in its library directory. That lookup is `findFile
-    // libraryFilePlaces`, the same executable-relative search that already does
-    // not resolve for this port, so a bare `-sfx` is refused rather than
-    // silently producing an archive with no stub.
+
     let sfx_default = match command.strip_prefix('s') {
         Some(rest) if command.starts_with('s') => rest,
         _ => "--",
     };
     let sfx = parsed.arg("sfx", sfx_default);
-    // The name is decided TWICE. `ArcCreate.hs:68` picks the SFX name up front
-    // for an archive that does not exist yet, and `renameArchiveAsSFX`
-    // (`:172`) renames afterwards in every case -- so `ch -sfx-` on an existing
-    // `x` still produces `x.arc`. Doing only the first gives the right bytes
-    // under the wrong name.
     let written_name = change_sfx_ext(sfx, archive_name);
     let archive_name: &str = &match std::path::Path::new(archive_name).exists() {
         true => archive_name.to_string(),
         false => written_name.clone(),
     };
-    match sfx {
-        "-" => {}
-        "--" => w.write_sfx(&old_sfx),
+    let (sfx_file_path, has_sfx): (Option<&str>, bool) = match sfx {
+        "-" => (None, false),
+        "--" => (None, !old_sfx.is_empty()),
         "" => {
             eprintln!(
                 "ERROR: a bare -sfx needs the default module freearc.sfx from the \
@@ -2124,28 +1968,15 @@ fn add(
             );
             return 2;
         }
-        name => match std::fs::read(name) {
-            Ok(module) => w.write_sfx(&module),
+        name => match std::fs::File::open(name).and_then(|f| f.metadata()) {
+            Ok(md) => (Some(name), md.len() > 0),
             Err(e) => {
                 eprintln!("ERROR: can't open SFX module {name}: {e}");
                 return 2;
             }
         },
-    }
-    // `--autorun'CMD'` — the command an SFX module runs after extracting itself.
-    // A DELIBERATE DIVERGENCE: the reference has no such option, and its
-    // installer SFX ran a hardcoded `setup.exe` with no way to name anything
-    // else. Recorded in the footer; see `block::FooterBlock::autorun`.
-    //
-    // Three refusals here rather than at run time, because a create-time error
-    // is one the person writing the archive can act on, and a run-time one is
-    // not: by then the archive is in someone else's hands.
-    // The grammar is `-sfx`'s, for the same reasons and so the two read alike:
-    //
-    //   --autorun'CMD'  run CMD
-    //   --autorun-      drop the command the input archive had
-    //   (absent)        keep it -- an update must not silently disarm an
-    //                   installer, exactly as it must not drop the comment
+    };
+
     let autorun = match parsed.arg("autorun", "--") {
         "--" => old_autorun.clone(),
         "-" => String::new(),
@@ -2153,16 +1984,13 @@ fn add(
     };
     let autorun: &str = &autorun;
     if !autorun.is_empty() {
-        if !w.has_sfx() {
+        if !has_sfx {
             eprintln!(
                 "ERROR: --autorun needs an SFX module (-sfx<module>); without one \
                  nothing would ever run the command"
             );
             return 2;
         }
-        // The program has to name something the archive itself extracted. Without
-        // this, `--autorun'../../../bin/sh'` runs whatever is on the machine, from
-        // a file the archive never contained.
         let program = autorun.split_ascii_whitespace().next().unwrap_or("");
         if !darc_arc::extract::is_safe(program) {
             eprintln!(
@@ -2171,359 +1999,31 @@ fn add(
             );
             return 2;
         }
-        // A NUL would terminate the stored string early, so what a reader ran
-        // would not be what was asked for.
         if autorun.contains('\0') {
             eprintln!("ERROR: --autorun: the command may not contain a NUL byte");
             return 2;
         }
-        w.set_autorun(autorun);
     }
+    let made_sfx = has_sfx;
 
-    // Captured here because `finish` consumes the writer, and the executable
-    // bit is set on the file long after that.
-    let made_sfx = w.has_sfx();
-
-    // `--nodir` suppresses every service block, the archive header included:
-    // the reference's output carries no `ArC` signature at all.
-    let nodir = parsed.flag("nodir");
-    if !nodir {
-        w.write_header();
-    }
-
-    // `dirs &&& [(aNO_COMPRESSION, dirs)]` (ArhiveFileList.hs:291): the
-    // directories block exists only when there ARE directories. Writing an
-    // empty one produces an archive that lists identically and is five bytes
-    // longer -- which is how `arc f` on a tree whose only subdirectory is not
-    // freshened first showed it.
-    let mut data_blocks: Vec<darc_arc::block::ArchiveBlock> = Vec::new();
-    if !dir_entries.is_empty() {
-        match w.write_data(&[], darc_arc::writer::no_compression(), dir_entries.len()) {
-            Ok(b) => data_blocks.push(b),
-            Err(e) => {
-                eprintln!("ERROR: {e}");
-                return 2;
-            }
-        }
-    }
-
-    // The kept blocks come BEFORE the freshly split ones: splitToSolidBlocks is
-    // `dirs ++ map … solidBlocksToKeep ++ concatMap splitOneType …`.
-    let mut kept_entries: Vec<Entry> = Vec::new();
-    for group in &kept_groups {
-        let (ai, bi) = match source_of.get(&group[0].stored_name) {
-            Some((ai, bi, _)) => (*ai, *bi),
-            None => continue,
-        };
-        let (src_info, src_bytes) = match sources.get(ai) {
-            Some(s) => s,
-            None => {
-                eprintln!("ERROR: internal: no input archive {ai}");
-                return 2;
-            }
-        };
-        let src = match src_info.data_blocks.get(bi) {
-            Some(b) => b,
-            None => {
-                eprintln!("ERROR: internal: block {bi} is not in input archive {ai}");
-                return 2;
-            }
-        };
-        // `isWholeSolidBlock` (ArhiveFileList.hs:387), all four conditions: the
-        // group starts at offset 0 of the block, has as many files as the block
-        // has, and is in increasing position order. A group failing any of them
-        // cannot be copied -- the block's bytes also contain the files that did
-        // not survive.
-        let positions: Vec<u64> = group
-            .iter()
-            .filter_map(|e| match source_of.get(&e.stored_name) {
-                // Same archive AND same block: a group can only be whole if
-                // every member agrees on both.
-                Some((a, b, p)) if *a == ai && *b == bi => Some(*p),
-                _ => None,
-            })
-            .collect();
-        // A block that carries encryption cannot be copied VERBATIM when the
-        // output is encrypted differently: its bytes are ciphertext under the
-        // old key, and copying them leaves the archive readable with the OLD
-        // password however the new one was spelled.
-        //
-        // The reference has this bug -- measured, `ch -opOLD -pNEW` exits 0
-        // there and the archive still opens with OLD -- and this port
-        // reproduced it faithfully. Fixed here deliberately, so the port
-        // writes DIFFERENT bytes than the reference for that one command line.
-        // The result is an ordinary archive any DArc can read; the
-        // reference's is one the user did not ask for.
-        let src_encrypted = src.compressor.iter().any(|m| darc_arc::block::is_encryption(m));
-        // `-p-` explicitly DROPS encryption, and is the same bug in the other
-        // direction: the reference exits 0 and leaves the archive encrypted.
-        // Read from the raw option because Passwords cannot tell "-p-" from
-        // "no -p at all" -- `dont_ask_passwords` is set by `-op-` as well.
-        //
-        // `ch -opOLD` with no -p is NOT this: keeping the encryption a plain
-        // copy already had is the right answer there.
-        let drop_encryption = parsed.all("password").contains(&"-");
-        let reencrypting = src_encrypted && (!pw.data.is_empty() || drop_encryption);
-
-        let whole = positions.len() == group.len()
-            && positions.first() == Some(&0)
-            && src.files == Some(group.len())
-            && positions.windows(2).all(|w| w[0] <= w[1])
-            && !reencrypting;
-
-        let block = match whole {
-            true => {
-                let start = src.pos as usize;
-                let end = start.saturating_add(src.comp_size as usize);
-                let packed = match src_bytes.get(start..end) {
-                    Some(p) => p,
-                    None => {
-                        eprintln!("ERROR: the input archive is truncated at block {bi}");
-                        return 2;
-                    }
-                };
-                for e in group {
-                    let mut e = e.clone();
-                    e.block = data_blocks.len();
-                    // The bytes are unchanged, so every offset into them is too.
-                    kept_entries.push(e.clone());
-                    drop(e);
-                }
-                w.write_copied_data(
-                    packed,
-                    src.orig_size,
-                    src.compressor.clone(),
-                    group.len(),
-                )
-            }
-            // A partial block is repacked, but with the block's OWN chain, not
-            // the -m default: the group is keyed by `cfCompressor . head`.
-            false => {
-                let mut body = Vec::new();
-                for e in group {
-                    let mut e = e.clone();
-                    e.block = data_blocks.len();
-                    e.pos_in_block = body.len() as u64;
-                    match contents.get(&e.stored_name) {
-                        Some(b) => body.extend_from_slice(b),
-                        None => {}
-                    }
-                    kept_entries.push(e);
-                }
-                // The stale encryption is STRIPPED: write_compressed_data
-                // appends the output's own, and leaving the old one here
-                // would encrypt the block twice.
-                let original = src
-                    .compressor
-                    .iter()
-                    .filter(|m| !darc_arc::block::is_encryption(m))
-                    .cloned()
-                    .collect::<Vec<String>>()
-                    .join("+");
-                let fitted = match darc_arc::memlimit::fit_for_add_limits(&original, body.len() as u64, climit, dlimit) {
-                    Some(f) => f,
-                    None => {
-                        eprintln!("ERROR: cannot fit {original} to {} bytes", body.len());
-                        return 2;
-                    }
-                };
-                let compressor: Vec<String> = fitted.split('+').map(str::to_string).collect();
-                // The chain that COMPRESSES is limited a second time, per block and
-                // after the dictionary was fitted -- and it is not the one stored.
-                let real: Vec<String> = darc_arc::memlimit::real_compressor(&fitted, climit)
-                    .split('+')
-                    .map(str::to_string)
-                    .collect();
-                match w.write_compressed_data(&body, compressor, real, group.len()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("ERROR: {e}");
-                        return 2;
-                    }
-                }
-            }
-        };
-        data_blocks.push(block);
-    }
-
-    // splitOneType (ArhiveFileList.hs:312) applied per file TYPE: each type's
-    // files are split into solid blocks by the -s criteria, and each block is
-    // packed with ITS OWN type's chain. Using the main chain for all of them
-    // was wrong by 1.500 to 3.100 bytes on the four multi-type levels.
-    //
-    // `aNO_COMPRESSION` short-circuits: "for fake compressors or -m0 there is
-    // no point in splitting the block into parts", so -m0 -s- is still ONE
-    // block however the grouping reads.
-    let mut reordered: Vec<Entry> = Vec::new();
-    for (ty, group) in &type_groups {
-        let chain = &chains[*ty];
-        // `addBlockSizeCrit` (`ArhiveFileList.hs:323`) -- criteria the
-        // COMPRESSOR imposes on top of the user's -s. It was ported and then
-        // never called, so a `dict:32k` chain packed one solid block of
-        // whatever size -s allowed instead of capping at 32Kb, and a tta/mm/jpg
-        // chain stayed solid when it must not be. Both are format differences:
-        // they move where blocks end.
-        let methods = &decoded[*ty].1;
-        let crits: Vec<darc_arc::grouping::Grouping> = match chain.as_str() {
-            "storing" => Vec::new(),
-            _ if darc_arc::method::is_fake_compressor(methods) => Vec::new(),
-            _ => {
-                let first = methods.first().map(String::as_str).unwrap_or("");
-                // `-lc` reaches the GROUPING, not just the chain. The criteria
-                // come from `compressor` in `ArhiveFileList.hs`, and that has
-                // already been through `limitCompressionMem climit`
-                // (`Cmdline.hs`) -- so a limit that shrinks a block method's
-                // block size moves where solid blocks END. Measured:
-                // `-mgrzip -lc2m` writes TWO data blocks where `-lc4m` writes
-                // one, and the port wrote one either way until this.
-                let parsed = darc_arc::method::Method::parse(first).map(|m| {
-                    let mut one = [m];
-                    // BOTH limits, in the reference's order (`Cmdline.hs`), and
-                    // NOT the dictionary limit -- that is per block, and the
-                    // criteria are what DECIDE the blocks.
-                    darc_arc::memlimit::limit_compression_mem(&mut one, climit);
-                    darc_arc::memlimit::limit_decompression_mem(&mut one, dlimit);
-                    let [m] = one;
-                    m
-                });
-                let size = parsed.as_ref().map_or(0, darc_arc::method::block_size);
-                // A DICT chain is capped at its block size wherever dict sits
-                // first; any OTHER block algorithm only when it is alone.
-                let is_dict = first.split(':').next() == Some("dict");
-                let dict_block = match is_dict {
-                    true => Some(size),
-                    false => None,
-                };
-                let lone_block = match size > 0 {
-                    true => Some(size),
-                    false => None,
-                };
-                darc_arc::grouping::add_block_size_crit(
-                    methods,
-                    darc_arc::method::make_non_solid(first),
-                    dict_block,
-                    lone_block,
-                    &solid.data,
-                )
-            }
-        };
-        let items: Vec<darc_arc::grouping::Item> = group
-            .iter()
-            .map(|&i| darc_arc::grouping::Item {
-                size: file_entries[i].size,
-                ext: darc_arc::sort::lc_extension(&file_entries[i].stored_name),
-            })
-            .collect();
-        let mut at = 0usize;
-        for len in darc_arc::grouping::split_blocks(&crits, &items) {
-            let mut body = Vec::new();
-            for &i in &group[at..at + len] {
-                let mut e = file_entries[i].clone();
-                e.block = data_blocks.len();
-                e.pos_in_block = body.len() as u64;
-                match contents.get(&e.stored_name) {
-                    Some(b) => body.extend_from_slice(b),
-                    None => {}
-                }
-                reordered.push(e);
-            }
-            at += len;
-            let fitted = match darc_arc::memlimit::fit_for_add_limits(chain, body.len() as u64, climit, dlimit) {
-                Some(f) => f,
-                None => {
-                    eprintln!("ERROR: cannot fit {chain} to {} bytes", body.len());
-                    return 2;
-                }
-            };
-            let compressor: Vec<String> = fitted.split('+').map(str::to_string).collect();
-            // The chain that COMPRESSES is limited a second time, per block and
-            // after the dictionary was fitted -- and it is not the one stored.
-            let real: Vec<String> = darc_arc::memlimit::real_compressor(&fitted, climit)
-                .split('+')
-                .map(str::to_string)
-                .collect();
-            match w.write_compressed_data(&body, compressor, real, len) {
-                Ok(b) => data_blocks.push(b),
-                Err(e) => {
-                    eprintln!("ERROR: {e}");
-                    return 2;
-                }
-            }
-        }
-    }
-    file_entries = reordered;
-
-    // Same order as the blocks: directories, then the copied/kept ones, then
-    // the freshly split ones. The directory stores block membership as a run
-    // length over this list, so the two orders have to agree.
-    let mut entries = dir_entries;
-    entries.extend(kept_entries);
-    entries.extend(file_entries);
-    // Under `--nodir` the directory is a service block like any other, so it
-    // is not written either -- its PAYLOAD would otherwise still land in the
-    // output even with the header and footer suppressed, which is exactly what
-    // made the first attempt ~120 bytes too long.
-    if !nodir {
-        w.write_directory(&data_blocks, &entries);
-    }
-
-    // `-tl`/`--timetolast` (ArcCreate.hs:170): stamp the finished archive with
-    // the mtime of the newest file IN it, so the archive is never older than
-    // its own contents. Directories are included -- `find_last_time` folds over
-    // the whole directory listing, not just the files.
-    //
-    // Captured here rather than after the write because `entries` is what was
-    // actually stored, which is not the same as what was on the command line.
-    let time_to_last: Option<i64> = match parsed.flag("timetolast") {
-        false => None,
-        true => entries.iter().map(|e| e.time).max(),
-    };
-    // An archive with nothing left in it is REMOVED, not written empty.
-    // Measured: `arc d a.arc "*"` leaves no file behind, because the basename
-    // match takes the directories too. Writing a 161-byte archive of nothing
-    // would be valid, listable, and not what the reference does.
-    if entries.is_empty() {
+    // An archive with nothing left in it is removed before creating a temp file.
+    if dir_entries.is_empty() && kept_groups.is_empty() && file_entries.is_empty() {
         match std::fs::remove_file(archive_name) {
             Ok(()) => {}
-            // Already absent is the same outcome.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 eprintln!("ERROR: {archive_name}: {e}");
                 return 2;
             }
         }
-        // ...and it is REPORTED, which it was not. `All OK` and exit 0 over an
-        // erased archive is the same class of untruth as the `Extracted 1
-        // files` printed under an ERROR that #140 removed: every observable
-        // said the command had succeeded, while what the user asked for -- an
-        // archive -- did not exist. A filespec that matches nothing is the
-        // common way to arrive here, and it is silent on the command line,
-        // so this was the only signal available.
-        //
-        // Matches the reference, measured: `WARNING: no files, erasing empty
-        // archive` on stderr and a non-zero exit, for `a` over an unmatched
-        // filespec and for `d '*'` alike. The reference's exit code is its
-        // warning COUNT; this port keeps no such counter and returns 1, which
-        // carries the part that matters -- not a success.
         eprintln!("WARNING: no files, erasing empty archive");
         return 1;
     }
 
-    // `getArcComment` (ArcCreate.hs:299). --archive-comment wins outright;
-    // otherwise the -z value decides, and its DEFAULT is "--" meaning "keep the
-    // one the input archive had". The `c` command is documented as "ch -z", so
-    // its default is "" -- read the new comment from stdin.
     let arccmt_default = if command == "c" { "" } else { "--" };
     let comment = match parsed.arg("archive-comment", "") {
         s if !s.is_empty() => s.to_string(),
         _ => match parsed.arg("arccmt", arccmt_default) {
-            // Read it from stdin, which is what `arc c` does.
-            //
-            // `uiInputArcComment` (CUI.hs:210) reads LINES UNTIL A LONE "." --
-            // not until end of file. Hitting EOF first is an error there
-            // (`hGetLine: end of file`) and the archive is left alone, so a
-            // piped comment that forgets its terminator must fail rather than
-            // silently replacing the comment with whatever arrived.
             "" => {
                 println!("Enter archive comment, ending with \".\" on separate line:");
                 drop(std::io::stdout().flush());
@@ -2550,11 +2050,8 @@ fn add(
                 }
                 lines.join("\n")
             }
-            // Delete the old comment.
             "-" => String::new(),
-            // Copy it -- the default.
             "--" => old_comment.clone(),
-            // Read it from the named file.
             file => match std::fs::read_to_string(file) {
                 Ok(s) => s.trim_end_matches(['\r', '\n']).to_string(),
                 Err(e) => {
@@ -2564,19 +2061,8 @@ fn add(
             },
         },
     };
-    // `opt_lock_archive = findNoArg o "lock" || cmd=="k"` (Cmdline.hs). The lock
-    // is one-way: there is no option that clears it, so an archive that arrived
-    // locked stays locked -- and a locked one is refused above before it gets
-    // here, so `old_locked` can only be false in practice. It is carried anyway
-    // rather than hard-coded, so that the day a `-k-` appears this still says
-    // what it means.
     let locked = old_locked || parsed.flag("lock") || command == "k";
 
-    // `-rr`, defaulting to the archive's own setting -- and the `rr…` command
-    // is `ch -rr…` (Cmdline.hs:124), so the suffix after "rr" is the value.
-    //
-    // `0.1%`/`0.01%` are rewritten to their `N*SS` spellings before the option
-    // is looked at, as `changeTo` does.
     let rr_default = match command.strip_prefix("rr") {
         Some(rest) => rest,
         None => "--",
@@ -2586,9 +2072,6 @@ fn add(
         "0.01%" => "0*64kb",
         s => s,
     };
-    // `rr_ok` runs before anything interprets the value, and it rejects "+" --
-    // so `arc a -rr+` is an error even though writeRecoveryBlocks has a case
-    // for it.
     if !darc_arc::recovery::option_is_valid(rr_option) {
         eprintln!(
             "ERROR: invalid value {rr_option:?} for option --recovery (-rr); \
@@ -2596,65 +2079,12 @@ fn add(
         );
         return 2;
     }
-    // The recommendation depends on the archive's size, which is not known
-    // until the blocks are written; `finish` is where it lands.
-    //
-    // `--nodir` stops short of all of it: no footer means no recovery record
-    // either, because a recovery block IS a service block.
-    let bytes = match nodir {
-        true => w.into_data_only(),
-        false => match darc_arc::recovery::resolve(rr_option, &old_recovery, 0).is_empty()
-        && rr_option != ""
-        && rr_option != "+"
-    {
-        // Nothing to add: the plain footer.
-        true => w.finish(&comment, "", locked),
-        false => {
-            // The size-dependent default needs the finished length, so ask the
-            // writer for it and resolve there.
-            let plain_len = w.projected_len(&comment, locked);
-            let recovery =
-                darc_arc::recovery::resolve(rr_option, &old_recovery, plain_len);
-            match recovery.is_empty() {
-                true => w.finish(&comment, "", locked),
-                false => {
-                    // Half the physical memory, as the C caps it. Not measured
-                    // here: a cap that varied with the machine would make the
-                    // archive's geometry vary with it too.
-                    const MEM_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-                    match w.finish_with_recovery(&comment, &recovery, locked, MEM_LIMIT) {
-                        Some(b) => b,
-                        None => {
-                            eprintln!(
-                                "ERROR: -rr{recovery}: not a recovery-info size \
-                                 (MEM, N, N%, MEM;SS, N%;SS, N*SS, -)"
-                            );
-                            return 2;
-                        }
-                    }
-                }
-            }
-        }
-    }};
 
-    // `-tk`/`--keeptime` (ArcCreate.hs:168) restores the archive's OWN mtime
-    // after an update, so refreshing an archive does not make it look new.
-    // Read before the write, because the write is what destroys it, and only
-    // when the archive already existed -- there is nothing to keep otherwise.
     let kept_time: Option<std::time::SystemTime> = match parsed.flag("keeptime") {
         false => None,
         true => std::fs::metadata(archive_name).and_then(|m| m.modified()).ok(),
     };
 
-    // `tempfileWrapper` (ArcCreate.hs:185): the archive is written to
-    // `$$temparc$$<n>.tmp` and only then renamed into place. Not
-    // archive-visible -- the bytes are the same either way -- but an
-    // interrupted run now leaves the temporary file rather than a TRUNCATED
-    // archive under the real name, which is the actual point.
-    //
-    // The directory is `-w` if given, else the archive's own. `%VAR` reads an
-    // environment variable, and `--create-in-workdir` with no -w means
-    // $TMPDIR, then $TEMP, then /tmp (Cmdline.hs:623-628).
     let workdir: String = match parsed.arg("workdir", "--") {
         "--" => match parsed.flag("create-in-workdir") {
             false => String::new(),
@@ -2674,50 +2104,519 @@ fn add(
             .unwrap_or_default(),
         false => std::path::PathBuf::from(&workdir),
     };
-    // `find 0`: the first free `$$temparc$$<n>.tmp`, giving up at 999 rather
-    // than looping.
-    let mut temp_path = None;
+    let mut created_temp: Option<(std::path::PathBuf, std::fs::File)> = None;
     for n in 0..1000 {
         let p = temp_dir.join(format!("$$temparc$${n}.tmp"));
-        if !p.exists() {
-            temp_path = Some(p);
-            break;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(f) => {
+                created_temp = Some((p, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                eprintln!("ERROR: {}: {e}", p.display());
+                return 2;
+            }
         }
     }
-    let temp_path = match temp_path {
-        Some(p) => p,
+    let (temp_path, temp_file) = match created_temp {
+        Some(pair) => pair,
         None => {
             eprintln!("ERROR: can't create temporary file in {}", temp_dir.display());
             return 2;
         }
     };
-    match std::fs::write(&temp_path, &bytes) {
-        Ok(()) => {}
-        Err(e) => {
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+
+    let mut w = darc_arc::writer::Writer::with_encryption_to(
+        darc_arc::writer::BufRwFile::new(temp_file),
+        algorithm,
+        pw.data.clone(),
+        pw.headers.clone(),
+    );
+    if let Some(dc) = dir_comp {
+        w.set_dir_compressor(dc);
+    }
+    if !autorun.is_empty() {
+        w.set_autorun(autorun);
+    }
+    match (sfx, sfx_file_path) {
+        ("-", _) => {}
+        ("--", _) => {
+            if let Err(e) = w.write_sfx_bytes(&old_sfx) {
+                eprintln!("ERROR: {}: {e}", temp_path.display());
+                return 2;
+            }
+        }
+        (_, Some(name)) => match std::fs::File::open(name) {
+            Ok(mut sf) => {
+                if let Err(e) = w.write_sfx_from_reader(&mut sf) {
+                    eprintln!("ERROR: can't read SFX module {name}: {e}");
+                    return 2;
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR: can't open SFX module {name}: {e}");
+                return 2;
+            }
+        },
+        (_, None) => {}
+    }
+
+    let nodir = parsed.flag("nodir");
+    if !nodir {
+        if let Err(e) = w.write_header_stream() {
             eprintln!("ERROR: {}: {e}", temp_path.display());
             return 2;
         }
     }
-    // `fileRename tempname filename`, falling back to a copy when the rename
-    // fails -- which is what happens when -w names a different filesystem.
+
+    let mut data_blocks: Vec<darc_arc::block::ArchiveBlock> = Vec::new();
+    if !dir_entries.is_empty() {
+        match w.write_data_stream_bytes(
+            &[],
+            darc_arc::writer::no_compression(),
+            dir_entries.len(),
+            cache_budget,
+        ) {
+            Ok(b) => data_blocks.push(b),
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                return 2;
+            }
+        }
+    }
+
+    let mut kept_entries: Vec<Entry> = Vec::new();
+    for group in &kept_groups {
+        let (ai, bi) = match source_of.get(&group[0].stored_name) {
+            Some((ai, bi, _)) => (*ai, *bi),
+            None => continue,
+        };
+        let (src_info, src_path) = match sources.get(ai) {
+            Some(s) => s,
+            None => {
+                eprintln!("ERROR: internal: no input archive {ai}");
+                return 2;
+            }
+        };
+        let src = match src_info.data_blocks.get(bi) {
+            Some(b) => b,
+            None => {
+                eprintln!("ERROR: internal: block {bi} is not in input archive {ai}");
+                return 2;
+            }
+        };
+        let positions: Vec<u64> = group
+            .iter()
+            .filter_map(|e| match source_of.get(&e.stored_name) {
+                Some((a, b, p)) if *a == ai && *b == bi => Some(*p),
+                Some(_) | None => None,
+            })
+            .collect();
+        let src_encrypted = src.compressor.iter().any(|m| darc_arc::block::is_encryption(m));
+        let drop_encryption = parsed.all("password").contains(&"-");
+        let reencrypting = src_encrypted && (!pw.data.is_empty() || drop_encryption);
+
+        let whole = positions.len() == group.len()
+            && positions.first() == Some(&0)
+            && src.files == Some(group.len())
+            && positions.windows(2).all(|w| w[0] <= w[1])
+            && !reencrypting;
+
+        let block = match whole {
+            true => {
+                use std::io::{Seek, SeekFrom};
+                let mut sf = match std::fs::File::open(src_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("ERROR: {}: {e}", src_path.display());
+                        return 2;
+                    }
+                };
+                let file_len = match sf.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        eprintln!("ERROR: {}: {e}", src_path.display());
+                        return 2;
+                    }
+                };
+                match src.pos.checked_add(src.comp_size) {
+                    Some(end) if end <= file_len => {}
+                    Some(_) | None => {
+                        eprintln!("ERROR: the input archive is truncated at block {bi}");
+                        return 2;
+                    }
+                }
+                if let Err(e) = sf.seek(SeekFrom::Start(src.pos)) {
+                    eprintln!("ERROR: {}: {e}", src_path.display());
+                    return 2;
+                }
+                for e in group {
+                    let mut e = e.clone();
+                    e.block = data_blocks.len();
+                    kept_entries.push(e);
+                }
+                match w.write_copied_stream(
+                    &mut sf,
+                    src.comp_size,
+                    src.orig_size,
+                    src.compressor.clone(),
+                    group.len(),
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        return 2;
+                    }
+                }
+            }
+            false => {
+                let mut planned_total = 0u64;
+                let mut items: Vec<BlockInputItem> = Vec::with_capacity(group.len());
+                for e in group {
+                    let mut e = e.clone();
+                    e.block = data_blocks.len();
+                    e.pos_in_block = planned_total;
+                    planned_total = planned_total.saturating_add(e.size);
+                    if let Some((sai, sbi, spos)) = source_of.get(&e.stored_name).copied() {
+                        items.push(BlockInputItem::Archive {
+                            ai: sai,
+                            bi: sbi,
+                            pos_in_block: spos,
+                            size: e.size,
+                        });
+                    }
+                    kept_entries.push(e);
+                }
+                let original = src
+                    .compressor
+                    .iter()
+                    .filter(|m| !darc_arc::block::is_encryption(m))
+                    .cloned()
+                    .collect::<Vec<String>>()
+                    .join("+");
+                let fitted = match darc_arc::memlimit::fit_for_add_limits(
+                    &original,
+                    planned_total,
+                    climit,
+                    dlimit,
+                ) {
+                    Some(f) => f,
+                    None => {
+                        eprintln!("ERROR: cannot fit {original} to {planned_total} bytes");
+                        return 2;
+                    }
+                };
+                let compressor: Vec<String> = fitted.split('+').map(str::to_string).collect();
+                let real: Vec<String> = darc_arc::memlimit::real_compressor(&fitted, climit)
+                    .split('+')
+                    .map(str::to_string)
+                    .collect();
+                let (pipe_w, mut pipe_r) =
+                    darc_arc::pipe::bounded_pipe(cache_budget, darc_arc::pipe::PIPE_CHUNK_SIZE);
+                let sources_ref = &sources;
+                let items_ref = &items;
+                let (prod_res, comp_res) = std::thread::scope(|scope| {
+                    let h = scope.spawn(move || {
+                        stream_items_to_pipe(items_ref, sources_ref, pw, cache_budget, pipe_w)
+                    });
+                    let cres = w.write_compressed_stream(
+                        &mut pipe_r,
+                        planned_total,
+                        compressor,
+                        real,
+                        group.len(),
+                        cache_budget,
+                    );
+                    drop(pipe_r);
+                    let pres = match h.join() {
+                        Ok(r) => r,
+                        Err(_) => Err("input reader thread panicked".to_string()),
+                    };
+                    (pres, cres)
+                });
+                match comp_res {
+                    Ok(b) => {
+                        if let Err(e) = prod_res {
+                            eprintln!("ERROR: {e}");
+                            return 2;
+                        }
+                        b
+                    }
+                    Err(darc_arc::decompress::Error::PipeClosed) => match prod_res {
+                        Err(e) => {
+                            eprintln!("ERROR: {e}");
+                            return 2;
+                        }
+                        Ok(_) => {
+                            eprintln!("ERROR: pipeline stage closed");
+                            return 2;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        return 2;
+                    }
+                }
+            }
+        };
+        data_blocks.push(block);
+    }
+
+    let mut reordered: Vec<Entry> = Vec::new();
+    for (ty, group) in &type_groups {
+        let chain = &chains[*ty];
+        let methods = &decoded[*ty].1;
+        let crits: Vec<darc_arc::grouping::Grouping> = match chain.as_str() {
+            "storing" => Vec::new(),
+            _ if darc_arc::method::is_fake_compressor(methods) => Vec::new(),
+            _ => {
+                let first = methods.first().map(String::as_str).unwrap_or("");
+                let parsed = darc_arc::method::Method::parse(first).map(|m| {
+                    let mut one = [m];
+                    darc_arc::memlimit::limit_compression_mem(&mut one, climit);
+                    darc_arc::memlimit::limit_decompression_mem(&mut one, dlimit);
+                    let [m] = one;
+                    m
+                });
+                let size = parsed.as_ref().map_or(0, darc_arc::method::block_size);
+                let is_dict = first.split(':').next() == Some("dict");
+                let dict_block = match is_dict {
+                    true => Some(size),
+                    false => None,
+                };
+                let lone_block = match size > 0 {
+                    true => Some(size),
+                    false => None,
+                };
+                darc_arc::grouping::add_block_size_crit(
+                    methods,
+                    darc_arc::method::make_non_solid(first),
+                    dict_block,
+                    lone_block,
+                    &solid.data,
+                )
+            }
+        };
+        let items_meta: Vec<darc_arc::grouping::Item> = group
+            .iter()
+            .map(|&i| darc_arc::grouping::Item {
+                size: file_entries[i].size,
+                ext: darc_arc::sort::lc_extension(&file_entries[i].stored_name),
+            })
+            .collect();
+        let mut at = 0usize;
+        for len in darc_arc::grouping::split_blocks(&crits, &items_meta) {
+            let mut block_entries: Vec<Entry> = Vec::with_capacity(len);
+            let mut input_items: Vec<BlockInputItem> = Vec::with_capacity(len);
+            let mut planned_total = 0u64;
+            for (local_idx, &i) in group[at..at + len].iter().enumerate() {
+                let mut e = file_entries[i].clone();
+                e.block = data_blocks.len();
+                e.pos_in_block = planned_total;
+                planned_total = planned_total.saturating_add(e.size);
+                if let Some((sai, sbi, spos)) = source_of.get(&e.stored_name).copied() {
+                    input_items.push(BlockInputItem::Archive {
+                        ai: sai,
+                        bi: sbi,
+                        pos_in_block: spos,
+                        size: e.size,
+                    });
+                } else if let Some(path) = disk_paths.get(&e.stored_name) {
+                    if zero_crc {
+                        e.crc = 0;
+                    } else {
+                        input_items.push(BlockInputItem::Disk {
+                            entry_idx: local_idx,
+                            path: path.clone(),
+                        });
+                    }
+                }
+                block_entries.push(e);
+            }
+            at += len;
+            let fitted = match darc_arc::memlimit::fit_for_add_limits(
+                chain,
+                planned_total,
+                climit,
+                dlimit,
+            ) {
+                Some(f) => f,
+                None => {
+                    eprintln!("ERROR: cannot fit {chain} to {planned_total} bytes");
+                    return 2;
+                }
+            };
+            let compressor: Vec<String> = fitted.split('+').map(str::to_string).collect();
+            let real: Vec<String> = darc_arc::memlimit::real_compressor(&fitted, climit)
+                .split('+')
+                .map(str::to_string)
+                .collect();
+
+            let mut blk = if zero_crc {
+                match w.write_compressed_stream(
+                    &mut std::io::empty(),
+                    planned_total,
+                    compressor,
+                    real,
+                    len,
+                    cache_budget,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        return 2;
+                    }
+                }
+            } else {
+                let (pipe_w, mut pipe_r) =
+                    darc_arc::pipe::bounded_pipe(cache_budget, darc_arc::pipe::PIPE_CHUNK_SIZE);
+                let sources_ref = &sources;
+                let items_ref = &input_items;
+                let (prod_res, comp_res) = std::thread::scope(|scope| {
+                    let h = scope.spawn(move || {
+                        stream_items_to_pipe(items_ref, sources_ref, pw, cache_budget, pipe_w)
+                    });
+                    let cres = w.write_compressed_stream(
+                        &mut pipe_r,
+                        planned_total,
+                        compressor,
+                        real,
+                        len,
+                        cache_budget,
+                    );
+                    drop(pipe_r);
+                    let pres = match h.join() {
+                        Ok(r) => r,
+                        Err(_) => Err("input reader thread panicked".to_string()),
+                    };
+                    (pres, cres)
+                });
+                let stats = match comp_res {
+                    Ok(b) => match prod_res {
+                        Ok(s) => (b, s),
+                        Err(e) => {
+                            eprintln!("ERROR: {e}");
+                            return 2;
+                        }
+                    },
+                    Err(darc_arc::decompress::Error::PipeClosed) => match prod_res {
+                        Err(e) => {
+                            eprintln!("ERROR: {e}");
+                            return 2;
+                        }
+                        Ok(_) => {
+                            eprintln!("ERROR: pipeline stage closed");
+                            return 2;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        return 2;
+                    }
+                };
+                for (local_idx, actual_size, actual_crc) in stats.1 {
+                    if let Some(e) = block_entries.get_mut(local_idx) {
+                        e.size = actual_size;
+                        e.crc = actual_crc;
+                    }
+                }
+                stats.0
+            };
+
+            if !zero_crc {
+                let mut running_pos = 0u64;
+                for e in &mut block_entries {
+                    e.pos_in_block = running_pos;
+                    running_pos = running_pos.saturating_add(e.size);
+                }
+                blk.orig_size = running_pos;
+            }
+            data_blocks.push(blk);
+            reordered.extend(block_entries);
+        }
+    }
+    file_entries = reordered;
+
+    let mut entries = dir_entries;
+    entries.extend(kept_entries);
+    entries.extend(file_entries);
+    if !nodir {
+        if let Err(e) = w.write_directory_stream(&data_blocks, &entries) {
+            eprintln!("ERROR: {}: {e}", temp_path.display());
+            return 2;
+        }
+    }
+
+    let time_to_last: Option<i64> = match parsed.flag("timetolast") {
+        false => None,
+        true => entries.iter().map(|e| e.time).max(),
+    };
+
+    let finished_file = match nodir {
+        true => w.into_inner_stream(),
+        false => match darc_arc::recovery::resolve(rr_option, &old_recovery, 0).is_empty()
+            && rr_option != ""
+            && rr_option != "+"
+        {
+            true => w.finish_stream(&comment, "", locked),
+            false => {
+                let plain_len = w.projected_len(&comment, locked);
+                let recovery = darc_arc::recovery::resolve(rr_option, &old_recovery, plain_len);
+                match recovery.is_empty() {
+                    true => w.finish_stream(&comment, "", locked),
+                    false => {
+                        const MEM_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+                        match w.finish_stream_with_recovery(&comment, &recovery, locked, MEM_LIMIT) {
+                            Ok(Some(f)) => Ok(f),
+                            Ok(None) => {
+                                eprintln!(
+                                    "ERROR: -rr{recovery}: not a recovery-info size \
+                                     (MEM, N, N%, MEM;SS, N%;SS, N*SS, -)"
+                                );
+                                return 2;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+        },
+    };
+    let finished_file = match finished_file {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("ERROR: {}: {e}", temp_path.display());
+            return 2;
+        }
+    };
+    // Close temp file and release input metadata before renaming (required on Windows).
+    drop(finished_file);
+    sources.clear();
+
     match std::fs::rename(&temp_path, archive_name) {
-        Ok(()) => {}
+        Ok(()) => temp_guard.disarm(),
         Err(_) => {
             println!("Copying temporary archive {} to {archive_name}", temp_path.display());
             match std::fs::copy(&temp_path, archive_name) {
-                Ok(_) => drop(std::fs::remove_file(&temp_path)),
+                Ok(_) => {
+                    drop(std::fs::remove_file(&temp_path));
+                    temp_guard.disarm();
+                }
                 Err(e) => {
                     eprintln!("ERROR: {archive_name}: {e}");
-                    drop(std::fs::remove_file(&temp_path));
                     return 2;
                 }
             }
         }
     }
 
-    // The two mtime options, in the reference's order (ArcCreate.hs:168-171):
-    // -tk first, then -tl, so giving both leaves the newest-file time. Applied
-    // before the SFX rename, which carries the mtime with it.
     match kept_time {
         Some(t) => match set_mtime(archive_name, t) {
             Ok(()) => {}
@@ -2726,8 +2625,6 @@ fn add(
         None => {}
     }
     match time_to_last {
-        // A negative or absurd stamp is the archive's problem, not ours;
-        // UNIX_EPOCH + a negative offset is simply refused by the conversion.
         Some(t) if t >= 0 => {
             let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64);
             match set_mtime(archive_name, when) {
@@ -2738,8 +2635,6 @@ fn add(
         _ => {}
     }
 
-    // `renameArchiveAsSFX` (ArcCreate.hs:172) -- after writing, in every case,
-    // not only when the archive was new.
     let archive_name: &str = match written_name != archive_name {
         false => archive_name,
         true => {
@@ -2754,18 +2649,6 @@ fn add(
         }
     };
 
-    // A DELIBERATE DIVERGENCE: a self-extracting archive is made EXECUTABLE.
-    //
-    // The reference does not do this, and on Windows it does not have to -- a
-    // `.exe` runs from its extension. On Unix nothing grants the bit, so
-    // `-sfx` produced a file that was a program in every respect except the one
-    // the kernel checks: `./installer` answered "Permission denied", and the
-    // only way to use what had just been built was to chmod it by hand.
-    //
-    // Applied after the SFX rename, so it lands on the final name, and modelled
-    // on `chmod +x` rather than a fixed 0755: the execute bit is added wherever
-    // a read bit is already set, so an archive written under a restrictive
-    // umask does not become world-runnable by being self-extracting.
     #[cfg(unix)]
     if made_sfx {
         use std::os::unix::fs::PermissionsExt;
@@ -2785,42 +2668,55 @@ fn add(
         }
     }
 
-    // `-v`/`--volume` (ArcCreate.hs:218) -- split the FINISHED archive into
-    // `.001`, `.002`, … and remove the original.
-    //
-    // There is no per-volume header and no cross-volume structure: it is a
-    // plain byte split, which is why the message tells the user to reassemble
-    // with `cat`. The read side exists in C (`darc_join_volumes`) and has NO
-    // caller, so nothing reads volumes back automatically -- checked, not
-    // assumed.
-    //
-    // The archive is written whole first and split after, so a `-v` smaller
-    // than the archive still needs room for both at once. That is the
-    // reference's behaviour too.
     match parsed.arg("volume", "") {
         "" => {}
         spec => {
             let volsize = match darc_arc::filter::parse_size(spec) {
                 Some(n) if n > 0 => n,
-                // `parseSize` errors out in the Haskell; a zero or unparseable
-                // size would otherwise loop for ever writing empty volumes.
                 _ => {
                     eprintln!("ERROR: -v{spec}: not a volume size");
                     return 2;
                 }
             };
+            let mut src = match std::fs::File::open(archive_name) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("ERROR: {archive_name}: {e}");
+                    return 2;
+                }
+            };
+            let total_len = match src.metadata() {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    eprintln!("ERROR: {archive_name}: {e}");
+                    return 2;
+                }
+            };
+            let mut remaining = total_len;
             let mut vol = 0usize;
-            for chunk in bytes.chunks(volsize as usize) {
+            while remaining > 0 {
                 vol += 1;
+                let take = remaining.min(volsize);
                 let name = format!("{archive_name}.{vol:03}");
-                match std::fs::write(&name, chunk) {
-                    Ok(()) => {}
+                let vf = match std::fs::File::create(&name) {
+                    Ok(f) => f,
                     Err(e) => {
                         eprintln!("ERROR: {name}: {e}");
                         return 2;
                     }
+                };
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, vf);
+                if let Err(e) = std::io::copy(&mut std::io::Read::take(&mut src, take), &mut writer) {
+                    eprintln!("ERROR: {name}: {e}");
+                    return 2;
                 }
+                if let Err(e) = writer.flush() {
+                    eprintln!("ERROR: {name}: {e}");
+                    return 2;
+                }
+                remaining -= take;
             }
+            drop(src);
             match std::fs::remove_file(archive_name) {
                 Ok(()) => {}
                 Err(e) => {
@@ -2837,36 +2733,22 @@ fn add(
         }
     }
 
-    // `postProcessWrapper` (ArcCreate.hs:248) -- only AFTER the archive is
-    // safely written, and only for files that came from disk.
     if del_dirs || del_files {
         println!("Deleting successfully archived files");
         for (_, disk, is_dir) in &found {
             if *is_dir {
                 continue;
             }
-            // `checkThatFileWasNotChanged` (ArcCreate.hs:287): size and mtime
-            // must still match what was archived. A file rewritten while the
-            // archive was being built is NOT deleted -- the copy in the archive
-            // is of the old contents, so removing it would lose the new ones.
             let same = match (std::fs::metadata(disk), scanned.get(disk)) {
                 (Ok(md), Some((size, time))) => md.len() == *size && mtime(&md) == *time,
-                // Never scanned, or gone: leave it alone. Deleting a file this
-                // run did not archive is the one outcome with no way back.
                 _ => false,
             };
             if !same {
                 continue;
             }
-            // `ignoreErrors . fileRemove`: a file that cannot be removed is not
-            // a failure of the archiving, which has already succeeded.
             drop(std::fs::remove_file(disk));
         }
         if del_dirs {
-            // `reverse dirs` -- deepest first, so a directory is empty by the
-            // time its own removal is attempted. `dirRemove` is likewise
-            // best-effort: a directory holding something that was not archived
-            // simply stays.
             for (_, disk, is_dir) in found.iter().rev() {
                 if *is_dir {
                     drop(std::fs::remove_dir(disk));
@@ -2875,19 +2757,26 @@ fn add(
         }
     }
 
-    // `-t`/`--test` (ArcCreate.hs:201): read the archive back and check every
-    // CRC before reporting success. Run last so it covers the finished
-    // artefact, including the SFX rename above.
     if parsed.flag("test") {
         println!("Testing {archive_name}");
         let path = std::path::Path::new(archive_name);
-        let rc = match (archive::read_info(path, pw), archive::open(path)) {
-            (Ok(info), Ok(data)) => {
+        let rc = match archive::read_info(path, pw) {
+            Ok(info) => {
                 let all: Vec<Entry> = info.entries.clone();
                 let empty = std::collections::HashSet::new();
-                darc_arc::extract::run_blocks(&info, &data, &Layout::default(), false, pw, &all, &empty, false)
+                darc_arc::extract::run_blocks_from_file(
+                    &info,
+                    path,
+                    &Layout::default(),
+                    false,
+                    pw,
+                    &all,
+                    &empty,
+                    false,
+                    cache_budget,
+                )
             }
-            (Err(e), _) | (_, Err(e)) => {
+            Err(e) => {
                 eprintln!("ERROR: {archive_name}: {e}");
                 2
             }
@@ -3070,6 +2959,391 @@ fn save_bad_ranges(path: &str, sectors: &[u64], control: &darc_arc::recovery::Co
     }
 }
 
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        TempFileGuard { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            drop(std::fs::remove_file(p));
+        }
+    }
+}
+
+fn read_prefix_from_file(path: &std::path::Path, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let want = usize::try_from(len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "SFX prefix exceeds memory limit")
+    })?;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(want)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e.to_string()))?;
+    buf.resize(want, 0);
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn max_compression_mem(decoded: &[(String, Vec<String>)]) -> u64 {
+    decoded
+        .iter()
+        .map(|(_, chain)| {
+            chain
+                .iter()
+                .filter_map(|m| darc_arc::method::Method::parse(m))
+                .filter_map(|m| darc_arc::memlimit::get_compression_mem(&m))
+                .fold(0u64, u64::saturating_add)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+struct SelectiveRangeWriter<'a> {
+    ranges: &'a [(u64, u64)],
+    next_idx: usize,
+    cursor: u64,
+    sink: &'a mut (dyn std::io::Write + Send),
+    err: Option<std::io::Error>,
+}
+
+impl<'a> SelectiveRangeWriter<'a> {
+    fn new(ranges: &'a [(u64, u64)], sink: &'a mut (dyn std::io::Write + Send)) -> Self {
+        SelectiveRangeWriter { ranges, next_idx: 0, cursor: 0, sink, err: None }
+    }
+}
+
+impl std::io::Write for SelectiveRangeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            while self.next_idx < self.ranges.len() {
+                let (start, size) = self.ranges[self.next_idx];
+                if size == 0 || start.saturating_add(size) <= self.cursor {
+                    self.next_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.next_idx >= self.ranges.len() {
+                self.cursor = self.cursor.saturating_add((buf.len() - off) as u64);
+                break;
+            }
+            let (start, size) = self.ranges[self.next_idx];
+            if self.cursor < start {
+                let gap = start - self.cursor;
+                let skip = (buf.len() - off).min(usize::try_from(gap).unwrap_or(usize::MAX));
+                off += skip;
+                self.cursor = self.cursor.saturating_add(skip as u64);
+                continue;
+            }
+            let end = start.saturating_add(size);
+            let rem = end.saturating_sub(self.cursor);
+            let take = (buf.len() - off).min(usize::try_from(rem).unwrap_or(usize::MAX));
+            if let Err(e) = self.sink.write_all(&buf[off..off + take]) {
+                self.err = Some(e);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "sink write failed",
+                ));
+            }
+            off += take;
+            self.cursor = self.cursor.saturating_add(take as u64);
+            if self.cursor >= end {
+                self.next_idx += 1;
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+struct RangeCaptureWriter {
+    start: u64,
+    end: u64,
+    cursor: u64,
+    out: Vec<u8>,
+}
+
+impl std::io::Write for RangeCaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let chunk_start = self.cursor;
+        let chunk_end = self.cursor.saturating_add(buf.len() as u64);
+        self.cursor = chunk_end;
+        if chunk_end > self.start && chunk_start < self.end {
+            let lo = chunk_start.max(self.start) - chunk_start;
+            let hi = chunk_end.min(self.end) - chunk_start;
+            self.out.extend_from_slice(&buf[lo as usize..hi as usize]);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct EntryProbeCtx<'a> {
+    disk_paths: &'a std::collections::HashMap<String, std::path::PathBuf>,
+    source_of: &'a std::collections::HashMap<String, (usize, usize, u64)>,
+    sources: &'a [(archive::ArchiveInfo, std::path::PathBuf)],
+    pw: &'a darc_arc::passwords::Passwords,
+    cache_budget: usize,
+    block_cache: std::cell::RefCell<Option<(usize, usize, Vec<u8>)>>,
+}
+
+struct OneEntryProbe<'a> {
+    ctx: &'a EntryProbeCtx<'a>,
+    stored_name: &'a str,
+    size: u64,
+}
+
+impl darc_arc::filetype::DataSource for OneEntryProbe<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        use std::io::{Read, Seek, SeekFrom};
+        if buf.is_empty() || offset >= self.size {
+            return 0;
+        }
+        if let Some(path) = self.ctx.disk_paths.get(self.stored_name) {
+            return darc_arc::filetype::FileDataSource(path.clone()).read_at(offset, buf);
+        }
+        let (ai, bi, pos_in_block) = match self.ctx.source_of.get(self.stored_name) {
+            Some(v) => *v,
+            None => return 0,
+        };
+        let (info, path) = match self.ctx.sources.get(ai) {
+            Some(s) => s,
+            None => return 0,
+        };
+        let blk = match info.data_blocks.get(bi) {
+            Some(b) => b,
+            None => return 0,
+        };
+        let want = buf.len().min(usize::try_from(self.size - offset).unwrap_or(usize::MAX));
+        if blk.orig_size <= self.ctx.cache_budget as u64 {
+            let mut cache = self.ctx.block_cache.borrow_mut();
+            let need_load = !matches!(cache.as_ref(), Some((cai, cbi, _)) if *cai == ai && *cbi == bi);
+            if need_load {
+                let mut f = match std::fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(_) => return 0,
+                };
+                if f.seek(SeekFrom::Start(blk.pos)).is_err() {
+                    return 0;
+                }
+                let compressor = match archive::keyed(&blk.compressor, blk, self.ctx.pw) {
+                    Ok(c) => c,
+                    Err(_) => return 0,
+                };
+                let mut src = std::io::BufReader::with_capacity(
+                    darc_arc::pipe::PIPE_CHUNK_SIZE,
+                    f.take(blk.comp_size),
+                );
+                let mut unpacked = Vec::new();
+                if darc_arc::decompress::decompress_chain_stream(
+                    &compressor,
+                    &mut src,
+                    &mut unpacked,
+                    blk.comp_size,
+                    blk.orig_size,
+                    self.ctx.cache_budget,
+                )
+                .is_err()
+                {
+                    return 0;
+                }
+                *cache = Some((ai, bi, unpacked));
+            }
+            if let Some((_, _, data)) = cache.as_ref() {
+                let abs = match pos_in_block.checked_add(offset).and_then(|v| usize::try_from(v).ok()) {
+                    Some(v) if v < data.len() => v,
+                    Some(_) | None => return 0,
+                };
+                let take = want.min(data.len() - abs);
+                buf[..take].copy_from_slice(&data[abs..abs + take]);
+                return take;
+            }
+            return 0;
+        }
+        let start = match pos_in_block.checked_add(offset) {
+            Some(s) => s,
+            None => return 0,
+        };
+        let end = start.saturating_add(want as u64);
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        if f.seek(SeekFrom::Start(blk.pos)).is_err() {
+            return 0;
+        }
+        let compressor = match archive::keyed(&blk.compressor, blk, self.ctx.pw) {
+            Ok(c) => c,
+            Err(_) => return 0,
+        };
+        let mut src = std::io::BufReader::with_capacity(
+            darc_arc::pipe::PIPE_CHUNK_SIZE,
+            f.take(blk.comp_size),
+        );
+        let mut cap = RangeCaptureWriter {
+            start,
+            end,
+            cursor: 0,
+            out: Vec::with_capacity(want),
+        };
+        if darc_arc::decompress::decompress_chain_stream(
+            &compressor,
+            &mut src,
+            &mut cap,
+            blk.comp_size,
+            blk.orig_size,
+            self.ctx.cache_budget,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        let take = cap.out.len().min(buf.len());
+        buf[..take].copy_from_slice(&cap.out[..take]);
+        take
+    }
+}
+
+enum BlockInputItem {
+    Disk {
+        entry_idx: usize,
+        path: std::path::PathBuf,
+    },
+    Archive {
+        ai: usize,
+        bi: usize,
+        pos_in_block: u64,
+        size: u64,
+    },
+}
+
+fn stream_items_to_pipe(
+    items: &[BlockInputItem],
+    sources: &[(archive::ArchiveInfo, std::path::PathBuf)],
+    pw: &darc_arc::passwords::Passwords,
+    cache_budget: usize,
+    mut pipe_w: darc_arc::pipe::PipeWriter,
+) -> Result<Vec<(usize, u64, u32)>, String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut disk_stats: Vec<(usize, u64, u32)> = Vec::new();
+    let mut read_buf = vec![0u8; darc_arc::pipe::PIPE_CHUNK_SIZE];
+    let mut i = 0usize;
+    while i < items.len() {
+        match &items[i] {
+            BlockInputItem::Disk { entry_idx, path } => {
+                let mut f = std::fs::File::open(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let mut running_crc = 0xFFFF_FFFFu32;
+                let mut total = 0u64;
+                loop {
+                    let n = match f.read(&mut read_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(format!("{}: {e}", path.display())),
+                    };
+                    running_crc = crc::update(running_crc, &read_buf[..n]);
+                    total = total.saturating_add(n as u64);
+                    pipe_w
+                        .write_all(&read_buf[..n])
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                disk_stats.push((*entry_idx, total, crc::finish(running_crc)));
+                i += 1;
+            }
+            BlockInputItem::Archive { ai, bi, pos_in_block, size } => {
+                let cur_ai = *ai;
+                let cur_bi = *bi;
+                let mut ranges: Vec<(u64, u64)> = vec![(*pos_in_block, *size)];
+                let mut prev_end = pos_in_block.saturating_add(*size);
+                let mut j = i + 1;
+                while j < items.len() {
+                    match &items[j] {
+                        BlockInputItem::Archive { ai: nai, bi: nbi, pos_in_block: np, size: ns }
+                            if *nai == cur_ai && *nbi == cur_bi && *np >= prev_end =>
+                        {
+                            ranges.push((*np, *ns));
+                            prev_end = np.saturating_add(*ns);
+                            j += 1;
+                        }
+                        BlockInputItem::Disk { .. } | BlockInputItem::Archive { .. } => break,
+                    }
+                }
+                i = j;
+                if ranges.iter().all(|(_, s)| *s == 0) {
+                    continue;
+                }
+                let (info, path) = match sources.get(cur_ai) {
+                    Some(s) => s,
+                    None => return Err(format!("internal: no input archive {cur_ai}")),
+                };
+                let blk = match info.data_blocks.get(cur_bi) {
+                    Some(b) => b,
+                    None => {
+                        return Err(format!(
+                            "internal: block {cur_bi} is not in input archive {cur_ai}"
+                        ));
+                    }
+                };
+                let mut f = std::fs::File::open(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let file_len = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+                match blk.pos.checked_add(blk.comp_size) {
+                    Some(end) if end <= file_len => {}
+                    Some(_) | None => {
+                        return Err(format!("the input archive is truncated at block {cur_bi}"));
+                    }
+                }
+                f.seek(SeekFrom::Start(blk.pos))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let compressor =
+                    archive::keyed(&blk.compressor, blk, pw).map_err(|e| e.to_string())?;
+                let mut src = std::io::BufReader::with_capacity(
+                    darc_arc::pipe::PIPE_CHUNK_SIZE,
+                    f.take(blk.comp_size),
+                );
+                let mut writer = SelectiveRangeWriter::new(&ranges, &mut pipe_w);
+                let res = darc_arc::decompress::decompress_chain_stream(
+                    &compressor,
+                    &mut src,
+                    &mut writer,
+                    blk.comp_size,
+                    blk.orig_size,
+                    cache_budget,
+                );
+                if let Some(err) = writer.err {
+                    return Err(err.to_string());
+                }
+                res.map_err(|e| format!("{}: {e}", blk.name()))?;
+            }
+        }
+    }
+    pipe_w.finish().map_err(|e| e.to_string())?;
+    Ok(disk_stats)
+}
+
 /// `--pretest` — check an existing archive BEFORE operating on it.
 ///
 /// The modes are `Options.hs:80`: 0 none, 1 recovery info only, 2 recovery or
@@ -3084,18 +3358,12 @@ fn pretest_archive(mode: i32, path: &std::path::Path, pw: &darc_arc::passwords::
     if mode <= 0 {
         return true;
     }
-    let data = match archive::open(path) {
-        Ok(d) => d,
-        // Unreadable is not the same as damaged, and the operation itself is
-        // about to fail on it with a better message.
-        Err(_) => return true,
-    };
-    let footer = match archive::read_footer(&data, pw) {
-        Ok((_, f)) => f,
+    let (_, footer) = match archive::read_footer_from_file(path, pw) {
+        Ok(f) => f,
         Err(_) => return true,
     };
     // `isNothing result` is the "no recovery information" case, not an error.
-    let had_recovery = match darc_arc::recovery::scan(&footer.blocks, &data) {
+    let had_recovery = match darc_arc::recovery::scan_from_file(&footer.blocks, path) {
         Ok(scan) => {
             if !scan.bad.is_empty() {
                 eprintln!(
@@ -3114,19 +3382,28 @@ fn pretest_archive(mode: i32, path: &std::path::Path, pw: &darc_arc::passwords::
         return true;
     }
     // The full test: every block, every CRC.
-    match (archive::read_info(path, pw), Ok::<&[u8], ()>(data.as_slice())) {
-        (Ok(info), Ok(bytes)) => {
+    match archive::read_info(path, pw) {
+        Ok(info) => {
             let all: Vec<Entry> = info.entries.clone();
             let empty = std::collections::HashSet::new();
-            let rc =
-                darc_arc::extract::run_blocks(&info, bytes, &Layout::default(), false, pw, &all, &empty, false);
+            let rc = darc_arc::extract::run_blocks_from_file(
+                &info,
+                path,
+                &Layout::default(),
+                false,
+                pw,
+                &all,
+                &empty,
+                false,
+                darc_arc::pipe::DEFAULT_MAX_CACHE as usize,
+            );
             if rc != 0 {
                 eprintln!("ERROR: {}: failed its pretest", path.display());
                 return false;
             }
             true
         }
-        _ => true,
+        Err(_) => true,
     }
 }
 

@@ -76,15 +76,48 @@ pub struct ArchiveInfo {
     pub data_cbytes: u64,
 }
 
-/// Read the whole file. Archives here are read wholly into memory on the way to
-/// listing anyway (the Haskell reads each block into a pool buffer), and one
-/// owned buffer is what lets the block decoders run in parallel over borrowed
-/// slices without a lock on the file handle.
+/// Read the whole file. Kept for `open()` and in-memory callers; archive
+/// listing, creation, testing, and extraction read only the needed blocks.
 fn read_all(path: &std::path::Path) -> Result<Vec<u8>, Error> {
     let mut f = std::fs::File::open(path)?;
     let size = f.metadata()?.len();
-    let mut buf = Vec::with_capacity(size as usize);
+    let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_range_from_file(path: &std::path::Path, pos: u64, len: u64, name: String) -> Result<Vec<u8>, Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let want = usize::try_from(len).map_err(|_| Error::Block {
+        name: name.clone(),
+        cause: decompress::Error::WrongSize { expected: usize::MAX, got: 0 },
+    })?;
+    let end = match pos.checked_add(len) {
+        Some(e) if e <= file_len => e,
+        Some(_) | None => {
+            return Err(Error::Block {
+                name,
+                cause: decompress::Error::WrongSize {
+                    expected: want,
+                    got: usize::try_from(file_len.saturating_sub(pos)).unwrap_or(usize::MAX),
+                },
+            });
+        }
+    };
+    let _ = end;
+    f.seek(SeekFrom::Start(pos))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(want).map_err(|e| Error::Block {
+        name: name.clone(),
+        cause: decompress::Error::Io(e.to_string()),
+    })?;
+    buf.resize(want, 0);
+    f.read_exact(&mut buf).map_err(|e| Error::Block {
+        name,
+        cause: decompress::Error::Io(e.to_string()),
+    })?;
     Ok(buf)
 }
 
@@ -102,6 +135,34 @@ pub fn read_footer(data: &[u8], pw: &Passwords) -> Result<(u64, FooterBlock), Er
     }
     let body = read_service_block(data, &descriptor, pw)?;
     // Relative to blPos of the footer BLOCK, not of its descriptor.
+    let base = descriptor.pos;
+    let name = descriptor.name();
+    let footer = block::read_footer(base, &body, descriptor)
+        .map_err(|cause| Error::Malformed { name, cause })?;
+    Ok((base, footer))
+}
+
+/// Read only the trailing `SCAN_MAX` bytes and the footer block from `path`.
+pub fn read_footer_from_file(
+    path: &std::path::Path,
+    pw: &Passwords,
+) -> Result<(u64, FooterBlock), Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let scan = block::SCAN_MAX.min(size);
+    let from = size - scan;
+    let scan_len = usize::try_from(scan).map_err(|_| Error::NoSignature)?;
+    let mut window = vec![0u8; scan_len];
+    f.seek(SeekFrom::Start(from))?;
+    f.read_exact(&mut window)?;
+
+    let (_at, descriptor) = block::find_descriptor(from, &window, window.len())
+        .map_err(|_| Error::NoSignature)?;
+    if descriptor.block_type != BlockType::Footer {
+        return Err(Error::NotAFooter);
+    }
+    let body = read_service_block_from_file(path, &descriptor, pw)?;
     let base = descriptor.pos;
     let name = descriptor.name();
     let footer = block::read_footer(base, &body, descriptor)
@@ -133,7 +194,8 @@ pub fn keyed(compressor: &[String], b: &ArchiveBlock, pw: &Passwords) -> Result<
             other @ (crate::encryption::Error::BadMethod(_)
             | crate::encryption::Error::Cipher(_)
             | crate::encryption::Error::BadHex { .. }
-            | crate::encryption::Error::NoEntropy) => Error::Block {
+            | crate::encryption::Error::NoEntropy
+            | crate::encryption::Error::Io(_)) => Error::Block {
                 name: b.name(),
                 cause: decompress::Error::BadMethod(other.to_string()),
             },
@@ -158,18 +220,55 @@ fn read_service_block(data: &[u8], b: &ArchiveBlock, pw: &Passwords) -> Result<V
         .map_err(|cause| Error::Block { name: b.name(), cause })
 }
 
+fn read_service_block_from_file(
+    path: &std::path::Path,
+    b: &ArchiveBlock,
+    pw: &Passwords,
+) -> Result<Vec<u8>, Error> {
+    let packed = read_range_from_file(path, b.pos, b.comp_size, b.name())?;
+    let orig_size = usize::try_from(b.orig_size).map_err(|_| Error::Block {
+        name: b.name(),
+        cause: decompress::Error::WrongSize { expected: usize::MAX, got: 0 },
+    })?;
+    let compressor = keyed(&b.compressor, b, pw)?;
+    decompress::read_block(&compressor, &packed, orig_size, b.crc)
+        .map_err(|cause| Error::Block { name: b.name(), cause })
+}
+
 /// `archiveReadInfo` — the footer, then every directory block.
+///
+/// Reads only the footer descriptor, footer block, and directory blocks from
+/// `path`, never the data blocks.
 pub fn read_info(path: &std::path::Path, pw: &Passwords) -> Result<ArchiveInfo, Error> {
-    let data = read_all(path)?;
-    let (_base, footer) = read_footer(&data, pw)?;
-    read_info_with(&data, footer, pw)
+    let (_base, footer) = read_footer_from_file(path, pw)?;
+    read_info_from_file_with(path, footer, pw)
 }
 
 /// `read_info`, but with the block list recovered by scanning — `-ba`.
 pub fn read_info_broken(path: &std::path::Path, pw: &Passwords) -> Result<ArchiveInfo, Error> {
-    let data = read_all(path)?;
-    let footer = scan_broken(&data)?;
-    read_info_with(&data, footer, pw)
+    let footer = scan_broken_from_file(path)?;
+    read_info_from_file_with(path, footer, pw)
+}
+
+fn read_info_from_file_with(
+    path: &std::path::Path,
+    footer: FooterBlock,
+    pw: &Passwords,
+) -> Result<ArchiveInfo, Error> {
+    let dir_blocks: Vec<&ArchiveBlock> =
+        footer.blocks.iter().filter(|b| b.block_type == BlockType::Dir).collect();
+    let dir_bytes = dir_blocks.iter().map(|b| b.orig_size).sum();
+    let dir_cbytes = dir_blocks.iter().map(|b| b.comp_size).sum();
+    let decoded: Vec<Result<directory::Directory, Error>> = dir_blocks
+        .par_iter()
+        .map(|b| {
+            let body = read_service_block_from_file(path, b, pw)?;
+            directory::read_directory(b.pos, &body)
+                .map_err(|cause| Error::Malformed { name: b.name(), cause })
+        })
+        .collect();
+    drop(dir_blocks);
+    assemble_archive_info(footer, dir_bytes, dir_cbytes, decoded)
 }
 
 /// The half of `read_info` that follows a footer, however that footer was
@@ -181,6 +280,8 @@ pub fn read_info_with(
 ) -> Result<ArchiveInfo, Error> {
     let dir_blocks: Vec<&ArchiveBlock> =
         footer.blocks.iter().filter(|b| b.block_type == BlockType::Dir).collect();
+    let dir_bytes = dir_blocks.iter().map(|b| b.orig_size).sum();
+    let dir_cbytes = dir_blocks.iter().map(|b| b.comp_size).sum();
 
     // The parallel step. Each directory block is decompressed and decoded on its
     // own; `collect` into a Vec keeps footer order regardless of completion
@@ -188,12 +289,21 @@ pub fn read_info_with(
     let decoded: Vec<Result<directory::Directory, Error>> = dir_blocks
         .par_iter()
         .map(|b| {
-            let body = read_service_block(&data, b, pw)?;
+            let body = read_service_block(data, b, pw)?;
             directory::read_directory(b.pos, &body)
                 .map_err(|cause| Error::Malformed { name: b.name(), cause })
         })
         .collect();
+    drop(dir_blocks);
+    assemble_archive_info(footer, dir_bytes, dir_cbytes, decoded)
+}
 
+fn assemble_archive_info(
+    footer: FooterBlock,
+    dir_bytes: u64,
+    dir_cbytes: u64,
+    decoded: Vec<Result<directory::Directory, Error>>,
+) -> Result<ArchiveInfo, Error> {
     let mut entries = Vec::new();
     let mut data_blocks = Vec::new();
     for d in decoded {
@@ -208,8 +318,6 @@ pub fn read_info_with(
         data_blocks.extend(d.blocks);
     }
 
-    let dir_bytes = dir_blocks.iter().map(|b| b.orig_size).sum();
-    let dir_cbytes = dir_blocks.iter().map(|b| b.comp_size).sum();
     let data_bytes = data_blocks.iter().map(|b| b.orig_size).sum();
     let data_cbytes = data_blocks.iter().map(|b| b.comp_size).sum();
 
@@ -323,4 +431,106 @@ pub fn scan_broken(data: &[u8]) -> Result<FooterBlock, Error> {
         sfx_size,
         autorun: String::new(),
     })
+}
+
+/// Windowed counterpart to [`scan_broken`] so `-ba` never reads a large
+/// archive wholly into memory.
+pub fn scan_broken_from_file(path: &std::path::Path) -> Result<FooterBlock, Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let file_len = f.metadata()?.len();
+    let sig = block::SIGNATURE.to_le_bytes();
+    let window_size: u64 = 1024 * 1024;
+    let overlap: u64 = block::SCAN_MAX;
+    let mut buf = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut blocks: Vec<ArchiveBlock> = Vec::new();
+
+    let mut offset = 0u64;
+    while offset < file_len {
+        let len = (window_size + overlap).min(file_len - offset) as usize;
+        buf.resize(len, 0);
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(&mut buf)?;
+        let search_end = window_size.min(file_len - offset) as usize;
+        let scan_limit = search_end.min(buf.len().saturating_sub(4));
+        for rel in 0..scan_limit {
+            if buf[rel..rel + 4] != sig {
+                continue;
+            }
+            let abs_pos = offset + rel as u64;
+            if !seen.insert(abs_pos) {
+                continue;
+            }
+            let max_end = (rel + block::SCAN_MAX as usize).min(buf.len());
+            for end in (rel + 8)..=max_end {
+                if let Ok(b) = block::read_descriptor(abs_pos, &buf[rel..end]) {
+                    blocks.push(b);
+                    break;
+                }
+            }
+        }
+        offset = offset.saturating_add(window_size);
+    }
+
+    if blocks.is_empty() {
+        return Err(Error::NoSignature);
+    }
+    blocks.reverse();
+    let sfx_size = blocks.iter().map(|b| b.pos).min().unwrap_or(0);
+    Ok(FooterBlock {
+        blocks,
+        locked: false,
+        comment: String::new(),
+        recovery: String::new(),
+        sfx_size,
+        autorun: String::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::Entry;
+    use crate::writer::{no_compression, Writer};
+
+    #[test]
+    fn read_info_and_broken_from_file_match_in_memory() {
+        let mut w = Writer::new();
+        w.write_header();
+        let body = b"hello streaming archive world";
+        let b = w.write_data(body, no_compression(), 1).expect("writes data");
+        let entries = vec![Entry {
+            stored_name: "a.txt".to_string(),
+            size: body.len() as u64,
+            time: 123,
+            is_dir: false,
+            crc: crate::crc::calc(body),
+            block: 0,
+            pos_in_block: 0,
+        }];
+        w.write_directory(&[b], &entries);
+        let bytes = w.finish("cmt", "", false);
+
+        let path = std::env::temp_dir().join(format!("darc-arch-test-{}.arc", std::process::id()));
+        std::fs::write(&path, &bytes).expect("writes temp");
+        let pw = Passwords::default();
+
+        let (_, mem_footer) = read_footer(&bytes, &pw).expect("mem footer");
+        let mem_info = read_info_with(&bytes, mem_footer.clone(), &pw).expect("mem info");
+        let file_info = read_info(&path, &pw).expect("file info");
+        assert_eq!(file_info.footer.blocks, mem_info.footer.blocks);
+        assert_eq!(file_info.footer.comment, mem_info.footer.comment);
+        assert_eq!(file_info.entries, mem_info.entries);
+        assert_eq!(file_info.data_blocks, mem_info.data_blocks);
+
+        let mem_broken = scan_broken(&bytes).expect("mem broken");
+        let file_broken = scan_broken_from_file(&path).expect("file broken");
+        assert_eq!(file_broken.blocks, mem_broken.blocks);
+
+        let broken_info = read_info_broken(&path, &pw).expect("broken info");
+        assert_eq!(broken_info.entries, mem_info.entries);
+
+        drop(std::fs::remove_file(&path));
+    }
 }

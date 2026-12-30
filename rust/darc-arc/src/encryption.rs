@@ -98,6 +98,8 @@ pub enum Error {
     /// so the run reported `BadPassword` and sent the user hunting for a
     /// password that was never wrong.
     BadHex { field: &'static str, value: String },
+    /// An I/O error while streaming ciphertext or plaintext.
+    Io(String),
 }
 
 impl std::fmt::Display for Error {
@@ -110,6 +112,7 @@ impl std::fmt::Display for Error {
             Error::BadHex { field, value } => {
                 write!(f, "the {field} in the encryption method is not valid hex: {value:?}")
             }
+            Error::Io(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -364,6 +367,38 @@ impl Encryption {
             false => (decode16_broken(&self.key), decode16_broken(&self.iv)),
         };
         apply_in_place(self.cipher, self.mode, &key, &iv, encrypting, data).map_err(Error::Cipher)
+    }
+
+    /// Streaming version of [`Encryption::apply`], using the same `hex_fix` key
+    /// and IV decoding.
+    pub fn apply_stream(
+        &self,
+        reader: &mut dyn std::io::Read,
+        writer: &mut dyn std::io::Write,
+        encrypting: bool,
+    ) -> Result<(), Error> {
+        let (key, iv) = match self.hex_fix {
+            true => (
+                decode16(&self.key)
+                    .ok_or_else(|| Error::BadHex { field: "key", value: self.key.clone() })?,
+                decode16(&self.iv)
+                    .ok_or_else(|| Error::BadHex { field: "IV", value: self.iv.clone() })?,
+            ),
+            false => (decode16_broken(&self.key), decode16_broken(&self.iv)),
+        };
+        darc_crypto::cipher::apply_stream(
+            self.cipher,
+            self.mode,
+            &key,
+            &iv,
+            encrypting,
+            reader,
+            writer,
+        )
+        .map_err(|e| match e {
+            darc_crypto::cipher::StreamError::Cipher(c) => Error::Cipher(c),
+            darc_crypto::cipher::StreamError::Io(io) => Error::Io(io.to_string()),
+        })
     }
 
     /// `deriveKey` (`Encryption.hs:106`) — PBKDF2-HMAC-SHA512 over

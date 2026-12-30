@@ -239,6 +239,101 @@ pub fn apply_in_place(
     }
 }
 
+/// Why a streaming encrypt or decrypt could not run.
+#[derive(Debug)]
+pub enum StreamError {
+    Cipher(Error),
+    Io(std::io::Error),
+}
+
+impl core::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StreamError::Cipher(e) => write!(f, "{e}"),
+            StreamError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+/// Encrypt or decrypt `reader` to `writer` in 256 KiB chunks, keeping the
+/// CTR/CFB mode state across chunk boundaries.
+pub fn apply_stream<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
+    cipher: Cipher,
+    mode: Mode,
+    key: &[u8],
+    iv: &[u8],
+    encrypting: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), StreamError> {
+    let want = cipher.block_length();
+    if iv.len() != want {
+        return Err(StreamError::Cipher(Error::IvLength { got: iv.len(), want }));
+    }
+    struct StreamOp<'a, R: ?Sized, W: ?Sized> {
+        key: &'a [u8],
+        iv: &'a [u8],
+        mode: Mode,
+        encrypting: bool,
+        reader: &'a mut R,
+        writer: &'a mut W,
+    }
+    impl<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized> WithCipher for StreamOp<'_, R, W> {
+        type Out = Result<(), StreamError>;
+        fn call<C>(self) -> Self::Out
+        where
+            C: BlockCipherEncrypt + BlockSizeUser + KeyInit,
+        {
+            let key_len = self.key.len();
+            let c = match C::new_from_slice(self.key) {
+                Ok(c) => c,
+                Err(_) => return Err(StreamError::Cipher(Error::KeyLength(key_len))),
+            };
+            let mut buf = vec![0u8; 256 * 1024];
+            match self.mode {
+                Mode::Ctr => {
+                    let mut st = ctr::Ctr::new(&c, self.iv);
+                    loop {
+                        let n = match self.reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(StreamError::Io(e)),
+                        };
+                        st.apply(&mut buf[..n]);
+                        self.writer.write_all(&buf[..n]).map_err(StreamError::Io)?;
+                    }
+                }
+                Mode::Cfb => {
+                    let mut st = cfb::Cfb::new(&c, self.iv);
+                    loop {
+                        let n = match self.reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(StreamError::Io(e)),
+                        };
+                        if self.encrypting {
+                            st.encrypt(&mut buf[..n]);
+                        } else {
+                            st.decrypt(&mut buf[..n]);
+                        }
+                        self.writer.write_all(&buf[..n]).map_err(StreamError::Io)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    let key_len = key.len();
+    match with_cipher(cipher, key_len, StreamOp { key, iv, mode, encrypting, reader, writer }) {
+        Some(r) => r,
+        None => Err(StreamError::Cipher(Error::KeyLength(key_len))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

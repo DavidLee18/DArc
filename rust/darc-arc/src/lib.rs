@@ -71,6 +71,7 @@ pub mod method;
 pub mod methodtable;
 pub mod options;
 pub mod passwords;
+pub mod pipe;
 pub mod recovery;
 pub mod sort;
 pub mod timefmt;

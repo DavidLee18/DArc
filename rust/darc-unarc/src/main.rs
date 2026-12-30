@@ -219,18 +219,11 @@ fn main() {
     //     unattended -- while `x`, `e`, `l` and `t` still mean exactly what
     //     they say and run nothing.
     if sfx.is_some() && !info.footer.autorun.is_empty() && !c.explicit_cmd {
-        let data = match archive::open(path) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("ERROR: {}: {e}", c.archive);
-                std::process::exit(2);
-            }
-        };
         let entries: Vec<Entry> = info.entries.clone();
         std::process::exit(autorun::run(
             &info.footer.autorun,
             &info,
-            &data,
+            path,
             &pw,
             &entries,
             c.assume_yes,
@@ -245,13 +238,6 @@ fn main() {
             darc_arc::extract::list(&c.cmd.to_string(), &info, &all)
         }
         cmd => {
-            let data = match archive::open(path) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("ERROR: {}: {e}", c.archive);
-                    std::process::exit(2);
-                }
-            };
             let entries: Vec<Entry> = info.entries.clone();
             let skip = std::collections::HashSet::new();
             let layout = match cmd {
@@ -262,8 +248,16 @@ fn main() {
                 let what = if cmd == 't' { "Testing" } else { "Extracting" };
                 println!("{what} {}", c.archive);
             }
-            darc_arc::extract::run_blocks(
-                &info, &data, &layout, cmd != 't', &pw, &entries, &skip, false,
+            darc_arc::extract::run_blocks_from_file(
+                &info,
+                path,
+                &layout,
+                cmd != 't',
+                &pw,
+                &entries,
+                &skip,
+                false,
+                darc_arc::pipe::DEFAULT_MAX_CACHE as usize,
             )
         }
     };

@@ -30,12 +30,67 @@ pub const CHUNKS: u64 = 5;
 /// `aChunkSize` — how big each probe is.
 pub const CHUNK_SIZE: u64 = 64 * 1024;
 
+/// Byte source probed by [`split_file_types`].
+///
+/// Only the sampled slices are read so probing a large file never loads its
+/// whole contents into memory.
+pub trait DataSource {
+    /// Read up to `buf.len()` bytes starting at `offset`, returning how many
+    /// bytes were copied (0 on EOF or read error).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize;
+}
+
+fn read_slice_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> usize {
+    let start = match usize::try_from(offset) {
+        Ok(i) if i < bytes.len() => i,
+        Ok(_) | Err(_) => return 0,
+    };
+    let take = buf.len().min(bytes.len() - start);
+    buf[..take].copy_from_slice(&bytes[start..start + take]);
+    take
+}
+
+impl DataSource for &[u8] {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        read_slice_at(self, offset, buf)
+    }
+}
+
+impl DataSource for Vec<u8> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        read_slice_at(self, offset, buf)
+    }
+}
+
+impl<const N: usize> DataSource for [u8; N] {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        read_slice_at(self, offset, buf)
+    }
+}
+
+/// [`DataSource`] backed by a file on disk, seeking to each probe offset.
+pub struct FileDataSource(pub std::path::PathBuf);
+
+impl DataSource for FileDataSource {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        use std::io::{Seek, SeekFrom};
+        let mut f = match std::fs::File::open(&self.0) {
+            Ok(f) => f,
+            Err(_) => return 0,
+        };
+        if f.seek(SeekFrom::Start(offset)).is_err() {
+            return 0;
+        }
+        crate::pipe::read_full(&mut f, buf).unwrap_or(0)
+    }
+}
+
 /// One file, as far as type detection is concerned.
 pub struct Candidate<'a> {
     pub stored_name: &'a str,
     pub size: u64,
-    /// The file's bytes. Held rather than re-read: the writer has them already.
-    pub data: &'a [u8],
+    /// Random-access source for only the probed slices.
+    pub source: &'a dyn DataSource,
     /// `getDefaultType` — the type `darc.groups` assigns, with any
     /// autodetectable type replaced by `$binary`.
     pub default_type: &'a str,
@@ -103,15 +158,17 @@ fn classify(
 ) -> Vec<String> {
     if is_mm_type(file.default_type) {
         // The MM path, kept for when a groups file does assign $wav/$bmp.
-        let head = &file.data[..(1024).min(file.data.len())];
-        if mmdet::detect::is_mm_header(detect_level as i32, head) {
+        let mut head = [0u8; 1024];
+        let head_len = file.source.read_at(0, &mut head);
+        if mmdet::detect::is_mm_header(detect_level as i32, &head[..head_len]) {
             return vec![file.default_type.to_string()];
         }
         let bytes = mmdet::detect::mm_bytes(detect_level as i32, file.size as i64) as u64;
-        let from = ((file.size.saturating_sub(bytes)) / 2) as usize;
-        let to = (from + bytes as usize).min(file.data.len());
-        let mid = file.data.get(from..to).unwrap_or(&[]);
-        if mmdet::detect::is_mm(detect_level as i32, mid) {
+        let from = (file.size.saturating_sub(bytes)) / 2;
+        let want = usize::try_from(bytes.min(file.size.saturating_sub(from))).unwrap_or(0);
+        let mut mid = vec![0u8; want];
+        let mid_len = file.source.read_at(from, &mut mid);
+        if mmdet::detect::is_mm(detect_level as i32, &mid[..mid_len]) {
             return vec![file.default_type.to_string()];
         }
         // A FAILED mm detection falls THROUGH to the $text/$compressed probing
@@ -124,13 +181,12 @@ fn classify(
         // look like multimedia puts it in `$compressed` in the reference, and
         // left it in the default chain here.
     }
+    let mut chunk = vec![0u8; usize::try_from(blocksize).unwrap_or(0)];
     positions
         .iter()
         .map(|&pos| {
-            let from = pos as usize;
-            let to = (from + blocksize as usize).min(file.data.len());
-            let chunk = file.data.get(from..to).unwrap_or(&[]);
-            mmdet::detect_datatype(chunk).name().to_string()
+            let n = file.source.read_at(pos, &mut chunk);
+            mmdet::detect_datatype(&chunk[..n]).name().to_string()
         })
         .collect()
 }
@@ -326,8 +382,13 @@ pub fn merge_by_type(
 mod tests {
     use super::*;
 
-    fn cand<'a>(name: &'a str, data: &'a [u8]) -> Candidate<'a> {
-        Candidate { stored_name: name, size: data.len() as u64, data, default_type: "$binary" }
+    fn cand<'a, T: AsRef<[u8]> + DataSource>(name: &'a str, data: &'a T) -> Candidate<'a> {
+        Candidate {
+            stored_name: name,
+            size: data.as_ref().len() as u64,
+            source: data,
+            default_type: "$binary",
+        }
     }
 
     /// The probe layout is integer arithmetic with three truncations, and the
@@ -451,6 +512,32 @@ mod tests {
         assert!(!out.is_empty());
         let covered: usize = out.iter().map(|(_, g)| g.len()).sum();
         assert_eq!(covered, 2, "every file must land in exactly one group");
+    }
+
+    #[test]
+    fn file_data_source_matches_slice_source() {
+        let data: Vec<u8> = (0..180_000u32).map(|i| (i % 97) as u8).collect();
+        let path = std::env::temp_dir().join(format!("darc-ft-src-{}.bin", std::process::id()));
+        std::fs::write(&path, &data).expect("writes temp");
+        let fsrc = FileDataSource(path.clone());
+        let slice_cand = Candidate {
+            stored_name: "sample.dat",
+            size: data.len() as u64,
+            source: &data,
+            default_type: "$binary",
+        };
+        let file_cand = Candidate {
+            stored_name: "sample.dat",
+            size: data.len() as u64,
+            source: &fsrc,
+            default_type: "$binary",
+        };
+        let names = vec![String::new(), "$text".to_string(), "$compressed".to_string()];
+        assert_eq!(
+            split_file_types(&[file_cand], &names, 4),
+            split_file_types(&[slice_cand], &names, 4)
+        );
+        drop(std::fs::remove_file(&path));
     }
 }
 

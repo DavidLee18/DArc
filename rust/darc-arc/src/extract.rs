@@ -268,6 +268,106 @@ mod tests {
         assert!(is_safe("..hidden"), "a leading .. in a NAME is not a traversal");
         assert!(is_safe("a..b/c"));
     }
+
+    #[test]
+    fn run_blocks_from_file_handles_edge_cases() {
+        use crate::archive;
+        use crate::passwords::Passwords;
+        use crate::writer::{no_compression, Writer};
+
+        let base = std::env::temp_dir().join(format!("darc-extract-stream-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let arc_path = base.join("test.arc");
+        let out_dir = base.join("out");
+
+        let a = b"hello ";
+        let b_mid = b"";
+        let c = b"streaming!";
+        let d_end = b"";
+        let mut solid = Vec::new();
+        solid.extend_from_slice(a);
+        solid.extend_from_slice(c);
+
+        let entries = vec![
+            Entry { stored_name: "empty0".to_string(), size: 0, time: 0, is_dir: false, crc: crate::crc::calc(b""), block: 0, pos_in_block: 0 },
+            Entry { stored_name: "a.txt".to_string(), size: a.len() as u64, time: 0, is_dir: false, crc: crate::crc::calc(a), block: 0, pos_in_block: 0 },
+            Entry { stored_name: "mid".to_string(), size: b_mid.len() as u64, time: 0, is_dir: false, crc: crate::crc::calc(b_mid), block: 0, pos_in_block: a.len() as u64 },
+            Entry { stored_name: "c.txt".to_string(), size: c.len() as u64, time: 0, is_dir: false, crc: crate::crc::calc(c), block: 0, pos_in_block: a.len() as u64 },
+            Entry { stored_name: "end".to_string(), size: d_end.len() as u64, time: 0, is_dir: false, crc: crate::crc::calc(d_end), block: 0, pos_in_block: solid.len() as u64 },
+        ];
+        let mut w = Writer::new();
+        w.write_header();
+        let blk = w.write_data(&solid, no_compression(), entries.len()).expect("block");
+        w.write_directory(&[blk], &entries);
+        let bytes = w.finish("", "", false);
+        std::fs::write(&arc_path, &bytes).expect("write arc");
+
+        let pw = Passwords::default();
+        let info = archive::read_info(&arc_path, &pw).expect("read info");
+        let layout = Layout { disk_basedir: out_dir.to_string_lossy().into_owned(), ..Layout::default() };
+
+        // Full extract including zero-byte files at start, middle, and end.
+        let rc = run_blocks_from_file(&info, &arc_path, &layout, true, &pw, &info.entries, &std::collections::HashSet::new(), false, 512 * 1024);
+        assert_eq!(rc, 0);
+        assert_eq!(std::fs::read(out_dir.join("empty0")).expect("empty0"), b"");
+        assert_eq!(std::fs::read(out_dir.join("a.txt")).expect("a"), a);
+        assert_eq!(std::fs::read(out_dir.join("mid")).expect("mid"), b"");
+        assert_eq!(std::fs::read(out_dir.join("c.txt")).expect("c"), c);
+        assert_eq!(std::fs::read(out_dir.join("end")).expect("end"), b"");
+
+        // Partial extract + skip.
+        let out2 = base.join("out2");
+        let layout2 = Layout { disk_basedir: out2.to_string_lossy().into_owned(), ..Layout::default() };
+        let only_c = vec![info.entries[3].clone()];
+        let rc2 = run_blocks_from_file(&info, &arc_path, &layout2, true, &pw, &only_c, &std::collections::HashSet::new(), false, 512 * 1024);
+        assert_eq!(rc2, 0);
+        assert_eq!(std::fs::read(out2.join("c.txt")).expect("c2"), c);
+        assert!(!out2.join("a.txt").exists());
+
+        let mut skip = std::collections::HashSet::new();
+        skip.insert("a.txt".to_string());
+        let out3 = base.join("out3");
+        let layout3 = Layout { disk_basedir: out3.to_string_lossy().into_owned(), ..Layout::default() };
+        assert_eq!(run_blocks_from_file(&info, &arc_path, &layout3, true, &pw, &info.entries, &skip, false, 512 * 1024), 0);
+        assert!(!out3.join("a.txt").exists());
+        assert_eq!(std::fs::read(out3.join("c.txt")).expect("c3"), c);
+
+        // CRC failure removes file unless keep_broken is true.
+        let mut bad_info = archive::read_info(&arc_path, &pw).expect("read info");
+        bad_info.entries[1].crc ^= 1;
+        let out4 = base.join("out4");
+        let layout4 = Layout { disk_basedir: out4.to_string_lossy().into_owned(), ..Layout::default() };
+        assert_eq!(run_blocks_from_file(&bad_info, &arc_path, &layout4, true, &pw, &bad_info.entries, &std::collections::HashSet::new(), false, 512 * 1024), 2);
+        assert!(!out4.join("a.txt").exists());
+        assert_eq!(run_blocks_from_file(&bad_info, &arc_path, &layout4, true, &pw, &bad_info.entries, &std::collections::HashSet::new(), true, 512 * 1024), 2);
+        assert_eq!(std::fs::read(out4.join("a.txt")).expect("kept broken"), a);
+
+        // Unsafe path is refused.
+        let mut unsafe_info = archive::read_info(&arc_path, &pw).expect("read info");
+        unsafe_info.entries[1].stored_name = "../escape.txt".to_string();
+        assert_eq!(run_blocks_from_file(&unsafe_info, &arc_path, &layout4, true, &pw, &unsafe_info.entries, &std::collections::HashSet::new(), false, 512 * 1024), 2);
+
+        // Truncated block fails cleanly.
+        let mut trunc_info = archive::read_info(&arc_path, &pw).expect("read info");
+        trunc_info.data_blocks[0].comp_size = bytes.len() as u64 + 100;
+        assert_eq!(run_blocks_from_file(&trunc_info, &arc_path, &layout4, false, &pw, &trunc_info.entries, &std::collections::HashSet::new(), false, 512 * 1024), 2);
+
+        // Empty block containing a zero-byte entry.
+        let mut we = Writer::new();
+        we.write_header();
+        let eblk = we.write_data(&[], no_compression(), 1).expect("empty blk");
+        we.write_directory(&[eblk], &[Entry { stored_name: "z".to_string(), size: 0, time: 0, is_dir: false, crc: crate::crc::calc(b""), block: 0, pos_in_block: 0 }]);
+        let epath = base.join("empty.arc");
+        std::fs::write(&epath, we.finish("", "", false)).expect("write empty arc");
+        let einfo = archive::read_info(&epath, &pw).expect("empty info");
+        let out5 = base.join("out5");
+        let layout5 = Layout { disk_basedir: out5.to_string_lossy().into_owned(), ..Layout::default() };
+        assert_eq!(run_blocks_from_file(&einfo, &epath, &layout5, true, &pw, &einfo.entries, &std::collections::HashSet::new(), false, 512 * 1024), 0);
+        assert_eq!(std::fs::read(out5.join("z")).expect("z"), b"");
+
+        drop(std::fs::remove_dir_all(&base));
+    }
 }
 
 // ── Shared with the `unarc` front-end ───────────────────────────────────────
@@ -502,6 +602,406 @@ pub fn run_blocks(
         // and is marked as one here rather than left looking like a free fix.
         // `arc-cli-check.sh` holds both builds against the disk and reports the
         // reference's miscount without failing on it.
+        println!(
+            "Extracted {} files, {} bytes.",
+            show3(written_files.load(atomic::Ordering::Relaxed)),
+            show3(written_bytes.load(atomic::Ordering::Relaxed))
+        );
+    }
+    if failures == 0 {
+        println!("All OK");
+        0
+    } else {
+        2
+    }
+}
+
+struct ActiveEntry<'a> {
+    entry: &'a Entry,
+    end: u64,
+    crc: u32,
+    disk_path: String,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    wrote_file: bool,
+    write_ok: bool,
+}
+
+/// Streaming sink that verifies CRCs and writes selected files in a solid block
+/// without materialising the whole block in memory.
+struct BlockExtractorWriter<'a> {
+    entries: Vec<&'a Entry>,
+    next_idx: usize,
+    cursor: u64,
+    active: Option<ActiveEntry<'a>>,
+    layout: &'a Layout,
+    relative: &'a Layout,
+    extracting: bool,
+    skip: &'a std::collections::HashSet<String>,
+    keep_broken: bool,
+    written_files: &'a std::sync::atomic::AtomicU64,
+    written_bytes: &'a std::sync::atomic::AtomicU64,
+    bad: Vec<String>,
+}
+
+impl<'a> BlockExtractorWriter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        mut entries: Vec<&'a Entry>,
+        layout: &'a Layout,
+        relative: &'a Layout,
+        extracting: bool,
+        skip: &'a std::collections::HashSet<String>,
+        keep_broken: bool,
+        written_files: &'a std::sync::atomic::AtomicU64,
+        written_bytes: &'a std::sync::atomic::AtomicU64,
+    ) -> Self {
+        entries.sort_by_key(|e| e.pos_in_block);
+        BlockExtractorWriter {
+            entries,
+            next_idx: 0,
+            cursor: 0,
+            active: None,
+            layout,
+            relative,
+            extracting,
+            skip,
+            keep_broken,
+            written_files,
+            written_bytes,
+            bad: Vec::new(),
+        }
+    }
+
+    fn open_file_for(&mut self, e: &Entry) -> Option<(String, std::io::BufWriter<std::fs::File>)> {
+        if !self.extracting {
+            return None;
+        }
+        if !is_safe(&self.relative.disk_name(e)) {
+            self.bad.push(format!("refusing unsafe path {:?}", e.stored_name));
+            return None;
+        }
+        if self.skip.contains(&e.stored_name) {
+            return None;
+        }
+        let name = self.layout.disk_name(e);
+        if let Some(dir) = std::path::Path::new(&name).parent() {
+            if let Err(err) = std::fs::create_dir_all(dir) {
+                self.bad.push(format!("{}: {err}", dir.display()));
+                return None;
+            }
+        }
+        match std::fs::File::create(&name) {
+            Ok(f) => Some((name, std::io::BufWriter::with_capacity(64 * 1024, f))),
+            Err(err) => {
+                self.bad.push(format!("{name}: {err}"));
+                None
+            }
+        }
+    }
+
+    fn handle_ready(&mut self) {
+        use std::sync::atomic::Ordering;
+        while self.active.is_none() && self.next_idx < self.entries.len() {
+            let e = self.entries[self.next_idx];
+            if e.pos_in_block < self.cursor {
+                self.bad.push(format!("{}: runs past the end of its block", e.stored_name));
+                self.next_idx += 1;
+                continue;
+            }
+            if e.pos_in_block > self.cursor {
+                break;
+            }
+            self.next_idx += 1;
+            if e.size == 0 {
+                let crc_ok = crate::crc::finish(0xFFFF_FFFF) == e.crc;
+                if !crc_ok {
+                    self.bad.push(format!("{}: CRC failed", e.stored_name));
+                    if !self.keep_broken {
+                        continue;
+                    }
+                }
+                if let Some((_name, mut f)) = self.open_file_for(e) {
+                    if let Err(err) = f.flush() {
+                        self.bad.push(format!("{}: {err}", e.stored_name));
+                    } else {
+                        self.written_files.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                continue;
+            }
+            let (disk_path, file, wrote_file, write_ok) = match self.open_file_for(e) {
+                Some((p, f)) => (p, Some(f), true, true),
+                None => (String::new(), None, false, false),
+            };
+            self.active = Some(ActiveEntry {
+                entry: e,
+                end: match e.pos_in_block.checked_add(e.size) {
+                    Some(end) => end,
+                    None => {
+                        self.bad.push(format!("{}: runs past the end of its block", e.stored_name));
+                        if wrote_file {
+                            drop(file);
+                            drop(std::fs::remove_file(&disk_path));
+                        }
+                        continue;
+                    }
+                },
+                crc: 0xFFFF_FFFF,
+                disk_path,
+                file,
+                wrote_file,
+                write_ok,
+            });
+        }
+    }
+
+    fn finish_active(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(mut act) = self.active.take() {
+            if let Some(mut f) = act.file.take() {
+                if let Err(err) = f.flush() {
+                    self.bad.push(format!("{}: {err}", act.disk_path));
+                    act.write_ok = false;
+                }
+            }
+            let crc_ok = crate::crc::finish(act.crc) == act.entry.crc;
+            if !crc_ok {
+                self.bad.push(format!("{}: CRC failed", act.entry.stored_name));
+                if !self.keep_broken {
+                    if act.wrote_file {
+                        drop(std::fs::remove_file(&act.disk_path));
+                    }
+                    return;
+                }
+            }
+            if self.extracting && act.write_ok {
+                self.written_files.fetch_add(1, Ordering::Relaxed);
+                self.written_bytes.fetch_add(act.entry.size, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if let Some(act) = self.active.take() {
+            drop(act.file);
+            if act.wrote_file {
+                drop(std::fs::remove_file(&act.disk_path));
+            }
+            self.bad.push(format!("{}: runs past the end of its block", act.entry.stored_name));
+        }
+        self.handle_ready();
+        while self.next_idx < self.entries.len() {
+            let e = self.entries[self.next_idx];
+            self.next_idx += 1;
+            self.bad.push(format!("{}: runs past the end of its block", e.stored_name));
+        }
+        self.bad
+    }
+
+    fn abort(mut self) -> Vec<String> {
+        if let Some(act) = self.active.take() {
+            drop(act.file);
+            if act.wrote_file {
+                drop(std::fs::remove_file(&act.disk_path));
+            }
+        }
+        self.bad
+    }
+}
+
+impl std::io::Write for BlockExtractorWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            self.handle_ready();
+            if let Some(act) = self.active.as_mut() {
+                let rem = act.end.saturating_sub(self.cursor);
+                let take = (buf.len() - off).min(usize::try_from(rem).unwrap_or(usize::MAX));
+                let slice = &buf[off..off + take];
+                act.crc = crate::crc::update(act.crc, slice);
+                if let Some(f) = act.file.as_mut() {
+                    if let Err(err) = f.write_all(slice) {
+                        self.bad.push(format!("{}: {err}", act.disk_path));
+                        act.file = None;
+                        act.write_ok = false;
+                    }
+                }
+                off += take;
+                self.cursor = self.cursor.saturating_add(take as u64);
+                if self.cursor == act.end {
+                    self.finish_active();
+                }
+            } else if self.next_idx < self.entries.len() {
+                let gap = self.entries[self.next_idx].pos_in_block.saturating_sub(self.cursor);
+                let skip = (buf.len() - off).min(usize::try_from(gap).unwrap_or(usize::MAX));
+                off += skip;
+                self.cursor = self.cursor.saturating_add(skip as u64);
+            } else {
+                let rest = buf.len() - off;
+                self.cursor = self.cursor.saturating_add(rest as u64);
+                off = buf.len();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(act) = self.active.as_mut() {
+            if let Some(f) = act.file.as_mut() {
+                f.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streaming counterpart to [`run_blocks`]: opens `path` per solid block, seeks
+/// to `b.pos`, and streams decompression straight into [`BlockExtractorWriter`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_blocks_from_file(
+    info: &crate::archive::ArchiveInfo,
+    path: &std::path::Path,
+    layout: &Layout,
+    extracting: bool,
+    pw: &crate::passwords::Passwords,
+    entries: &[Entry],
+    skip: &std::collections::HashSet<String>,
+    keep_broken: bool,
+    cache_budget: usize,
+) -> i32 {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic;
+
+    let relative = Layout { disk_basedir: String::new(), ..layout.clone() };
+    if extracting && layout.creates_directories() {
+        for e in entries.iter().filter(|e| e.is_dir) {
+            if !is_safe(&relative.disk_name(e)) {
+                eprintln!("ERROR: refusing unsafe path {:?}", e.stored_name);
+                return 2;
+            }
+            if let Err(err) = std::fs::create_dir_all(layout.disk_name(e)) {
+                eprintln!("ERROR: {}: {err}", e.stored_name);
+                return 2;
+            }
+        }
+    }
+
+    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+    if !extracting {
+        println!(
+            "Testing {} files, {} bytes.",
+            show3(entries.len() as u64),
+            show3(total_bytes)
+        );
+    }
+
+    let mut per_block: Vec<Vec<&Entry>> = vec![Vec::new(); info.data_blocks.len()];
+    for e in entries {
+        if let Some(v) = per_block.get_mut(e.block) {
+            v.push(e);
+        }
+    }
+
+    let written_files = atomic::AtomicU64::new(0);
+    let written_bytes = atomic::AtomicU64::new(0);
+
+    let results: Vec<Vec<String>> = per_block
+        .par_iter()
+        .enumerate()
+        .map(|(bi, block_entries)| {
+            let mut bad = Vec::new();
+            let b = match info.data_blocks.get(bi) {
+                Some(b) => b,
+                None => return bad,
+            };
+            let file_entries: Vec<&Entry> =
+                block_entries.iter().copied().filter(|e| !e.is_dir).collect();
+            if file_entries.is_empty() {
+                return bad;
+            }
+            let mut f = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    bad.push(format!("{}: {e}", b.name()));
+                    return bad;
+                }
+            };
+            let file_len = match f.metadata() {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    bad.push(format!("{}: {e}", b.name()));
+                    return bad;
+                }
+            };
+            match b.pos.checked_add(b.comp_size) {
+                Some(end) if end <= file_len => {}
+                Some(_) | None => {
+                    bad.push(format!("{} is truncated", b.name()));
+                    return bad;
+                }
+            }
+            if let Err(e) = f.seek(SeekFrom::Start(b.pos)) {
+                bad.push(format!("{}: {e}", b.name()));
+                return bad;
+            }
+            let compressor = match crate::archive::keyed(&b.compressor, b, pw) {
+                Ok(c) => c,
+                Err(e) => {
+                    bad.push(format!("{e}"));
+                    return bad;
+                }
+            };
+            let mut src = std::io::BufReader::with_capacity(
+                crate::pipe::PIPE_CHUNK_SIZE,
+                f.take(b.comp_size),
+            );
+            let mut extractor = BlockExtractorWriter::new(
+                file_entries,
+                layout,
+                &relative,
+                extracting,
+                skip,
+                keep_broken,
+                &written_files,
+                &written_bytes,
+            );
+            match crate::decompress::decompress_chain_stream(
+                &compressor,
+                &mut src,
+                &mut extractor,
+                b.comp_size,
+                b.orig_size,
+                cache_budget,
+            ) {
+                Ok(()) => extractor.finish(),
+                Err(e) => {
+                    let mut out = extractor.abort();
+                    out.insert(0, format!("{}: {e}", b.name()));
+                    out
+                }
+            }
+        })
+        .collect();
+
+    let mut failures = 0usize;
+    for block in &results {
+        for msg in block {
+            eprintln!("ERROR: {msg}");
+            failures += 1;
+        }
+    }
+
+    if !extracting {
+        let packed: u64 =
+            info.data_blocks.iter().filter(|b| b.orig_size > 0).map(|b| b.comp_size).sum();
+        println!(
+            "Tested {} files, {} => {} bytes. Ratio {}%",
+            show3(entries.len() as u64),
+            show3(packed),
+            show3(total_bytes),
+            ratio3(packed, total_bytes)
+        );
+    } else {
         println!(
             "Extracted {} files, {} bytes.",
             show3(written_files.load(atomic::Ordering::Relaxed)),

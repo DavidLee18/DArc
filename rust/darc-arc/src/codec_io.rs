@@ -102,6 +102,10 @@ pub enum Error {
     Codec(c_int),
     /// The codec asked the callback for something this bridge does not answer.
     UnsupportedRequest(String),
+    /// An underlying `Read` or `Write` failed.
+    Io(String),
+    /// An adjacent pipeline stage stopped before finishing.
+    PipeClosed,
 }
 
 impl std::fmt::Display for Error {
@@ -109,6 +113,8 @@ impl std::fmt::Display for Error {
         match self {
             Error::Codec(code) => write!(f, "codec returned {code}"),
             Error::UnsupportedRequest(what) => write!(f, "codec asked for {what:?}"),
+            Error::Io(msg) => write!(f, "{msg}"),
+            Error::PipeClosed => write!(f, "pipeline stage closed"),
         }
     }
 }
@@ -149,6 +155,118 @@ where
         return Err(Error::Codec(code));
     }
     Ok(state.output)
+}
+
+struct StreamIo<'a> {
+    reader: &'a mut dyn std::io::Read,
+    writer: &'a mut dyn std::io::Write,
+    io_error: Option<std::io::Error>,
+    pipe_closed: bool,
+    unsupported_request: Option<String>,
+}
+
+/// Streaming callback matching [`mem_callback`], using [`crate::pipe::read_full`]
+/// so codecs never observe a spurious short read before genuine EOF.
+///
+/// # Safety
+/// Same lifetime and validity contract as [`mem_callback`], with `aux` pointing
+/// to a live `StreamIo`.
+unsafe extern "C" fn stream_callback(
+    what: *const c_char,
+    buf: *mut c_void,
+    size: c_int,
+    aux: *mut c_void,
+) -> c_int {
+    if aux.is_null() || size < 0 {
+        return darc_codecs::ffi::FREEARC_ERRCODE_GENERAL;
+    }
+    // SAFETY: `run_stream` owns `state` for the entire codec call.
+    let state = unsafe { &mut *(aux as *mut StreamIo<'_>) };
+    let n = size as usize;
+    // SAFETY: `what` is a NUL-terminated literal from the codec.
+    let request = unsafe { core::ffi::CStr::from_ptr(what) };
+    match request.to_bytes() {
+        b"read" => {
+            if buf.is_null() {
+                return darc_codecs::ffi::FREEARC_ERRCODE_GENERAL;
+            }
+            // SAFETY: caller promises `n` writable bytes at `buf`.
+            let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, n) };
+            match crate::pipe::read_full(state.reader, dst) {
+                Ok(got) => got as c_int,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        state.pipe_closed = true;
+                    }
+                    state.io_error = Some(e);
+                    darc_codecs::ffi::FREEARC_ERRCODE_IO
+                }
+            }
+        }
+        b"write" => {
+            if buf.is_null() {
+                return darc_codecs::ffi::FREEARC_ERRCODE_GENERAL;
+            }
+            // SAFETY: caller promises `n` readable bytes at `buf`.
+            let src = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };
+            match state.writer.write_all(src) {
+                Ok(()) => n as c_int,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        state.pipe_closed = true;
+                    }
+                    state.io_error = Some(e);
+                    darc_codecs::ffi::FREEARC_ERRCODE_IO
+                }
+            }
+        }
+        b"quasiwrite" => n as c_int,
+        other => {
+            state.unsupported_request = Some(String::from_utf8_lossy(other).into_owned());
+            darc_codecs::ffi::FREEARC_ERRCODE_NOT_IMPLEMENTED
+        }
+    }
+}
+
+/// Run one streaming `darc-codecs` codec from `reader` to `writer` without
+/// buffering the entire input or output in memory.
+pub fn run_stream<F>(
+    reader: &mut dyn std::io::Read,
+    writer: &mut dyn std::io::Write,
+    f: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(&Io) -> c_int,
+{
+    let mut state = StreamIo {
+        reader,
+        writer,
+        io_error: None,
+        pipe_closed: false,
+        unsupported_request: None,
+    };
+    let aux = (&mut state) as *mut StreamIo<'_> as *mut c_void;
+    // SAFETY: `io` is dropped before `state` is inspected or dropped.
+    let code = {
+        let io = match unsafe { Io::new(Some(stream_callback), aux) } {
+            Some(io) => io,
+            None => return Err(Error::Codec(darc_codecs::ffi::FREEARC_ERRCODE_GENERAL)),
+        };
+        f(&io)
+    };
+    if let Some(what) = state.unsupported_request {
+        return Err(Error::UnsupportedRequest(what));
+    }
+    if state.pipe_closed {
+        return Err(Error::PipeClosed);
+    }
+    if let Some(err) = state.io_error {
+        return Err(Error::Io(err.to_string()));
+    }
+    if code < OK {
+        return Err(Error::Codec(code));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,5 +331,74 @@ mod tests {
         // quasiwrite IS answered, so this must succeed -- the point of the case
         // is that the arm exists and quasiwrite is not in it.
         assert!(err.is_ok(), "quasiwrite must be answered, not refused");
+    }
+
+    struct Dribble<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+
+    impl std::io::Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn run_stream_assembles_full_reads_from_dribbling_reader() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut r = Dribble { data: &data, pos: 0, step: 7 };
+        let mut out = Vec::new();
+        run_stream(&mut r, &mut out, |io| {
+            let mut buf = [0u8; 256];
+            let mut calls = 0usize;
+            loop {
+                let n = io.read(&mut buf);
+                if n <= 0 {
+                    assert!(calls >= 3);
+                    return n;
+                }
+                if calls < 3 {
+                    assert_eq!(n, 256, "must fill full buffer before EOF");
+                }
+                calls += 1;
+                if io.write(&buf[..n as usize]) < 0 {
+                    return darc_codecs::ffi::FREEARC_ERRCODE_IO;
+                }
+            }
+        })
+        .expect("streams");
+        assert_eq!(out, data);
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn run_stream_surfaces_writer_io_error() {
+        let mut r = std::io::Cursor::new(b"hello".to_vec());
+        let mut w = FailingWriter;
+        let err = run_stream(&mut r, &mut w, |io| {
+            let mut buf = [0u8; 5];
+            let n = io.read(&mut buf);
+            if n <= 0 {
+                return n;
+            }
+            io.write(&buf[..n as usize])
+        })
+        .expect_err("surfaces io error");
+        assert_eq!(err, Error::Io("disk full".to_string()));
     }
 }
