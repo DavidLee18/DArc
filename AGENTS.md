@@ -68,6 +68,16 @@ what the C did too — `unarc.cpp:178` sets the flag and nothing reads it, since
 appending `.arc` was an unimplemented TODO. Here it had been a usage error,
 exiting 2. Gated in `rust/difftest/unarc-check.sh` and in `darc-unarc`'s own tests.
 
+An eighth follows PR #181: **explicit `-lc`/`-ld` values outside `1mb..=64gb`
+(`1mb..=4gb` on 32-bit, or percentages outside `1..=100%`) and `ppmd` memory
+outside `1mb..=2047mb` are refused (exit 2) rather than crashing or saturating.**
+The C reference's `C_PPMD.cpp:130` clamps nothing (`if (_mem==0) return;`), so
+`-lc512b` or `-mppmd:m512b` corrupts its heap and used to panic this port in
+`ppmd/model.rs`, while overflowing unit multiplications saturated to `u64::MAX`
+("unlimited"). `-lc-`/`-ld-` still mean unlimited, and `-ld1m` remains accepted
+(including `big-lzma-d64m-ld1m`'s warning path). Gated in `memlimit.rs`,
+`method.rs`, `ppmd/mod.rs`, and `rust/difftest/arc-golden-check.sh`.
+
 **The port is finished: the archiver is Rust, end to end.** Rust ~78,000 lines
 (every codec, the crypto, the `.7z` reader, SREP, and the whole application
 layer). **No C++ is on any shipped path any more**, and none is compiled into

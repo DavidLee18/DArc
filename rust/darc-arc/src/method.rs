@@ -869,6 +869,11 @@ fn parse_ppmd(params: &[&str]) -> Option<PpmdParams> {
     if p.order < 2 || p.order > 128 {
         return None;
     }
+    // Deliberate divergence: reject PPMd memory budgets below 1 MiB or above
+    // 2047 MiB rather than letting the suballocator panic or corrupt the heap.
+    if !(darc_codecs::ppmd::MIN_MEM..=darc_codecs::ppmd::MAX_MEM).contains(&p.mem) {
+        return None;
+    }
     Some(p)
 }
 
@@ -1803,6 +1808,11 @@ mod tests {
         assert_eq!(Method::parse("ppmd:o129"), None);
         assert!(Method::parse("ppmd:o2").is_some());
         assert!(Method::parse("ppmd:o128").is_some());
+        assert_eq!(Method::parse("ppmd:m0"), None);
+        assert_eq!(Method::parse("ppmd:m512b"), None);
+        assert_eq!(Method::parse("ppmd:m2048m"), None);
+        assert!(Method::parse("ppmd:m1m").is_some());
+        assert!(Method::parse("ppmd:m2047m").is_some());
     }
 
     /// LZP's barrier defaults to INT_MAX -- "no barrier". A zero default would

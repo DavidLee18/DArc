@@ -136,3 +136,9 @@ contained  x-mixed-separators   refuse  unsafe-name  sub\..\..\evil.txt -- the s
 contained  x-leading-backslash  refuse  unsafe-name  \evil.txt is absolute from the drive root on Windows. The port sanitises it to evil.txt inside the destination; the reference writes it verbatim (#136).
 contained  x-drive-letter       refuse  unsafe-name  d:\evil.txt -- strip_root's doc always claimed it removed d:\ while the code trimmed only /, leaving \evil.txt (#136).
 contained  x-unc-path           refuse  unsafe-name  \\server\share names another host on Windows. Sanitised to server\share inside the destination (#136).
+refused  lc-below-min           refuse  crashed    -lc512b is below the 1 MB minimum; the C reference corrupts PPMd's heap and the port used to panic in ppmd/model.rs. Refused cleanly instead.
+refused  ld-below-min           refuse  crashed    As lc-below-min, via -ld512b.
+refused  lc-above-max           refuse  accepted   -lc1t exceeds the maximum memory limit (64 GB on 64-bit, 4 GB on 32-bit); refused cleanly instead of saturating or truncating.
+refused  ld-above-max           refuse  accepted   As lc-above-max, via -ld1t.
+refused  ppmd-mem-below-min     refuse  crashed    -mppmd:m512b is below PPMd's 1 MB minimum; refused cleanly instead of corrupting the heap or panicking in start_model_rare.
+refused  ppmd-mem-above-max     refuse  accepted   -mppmd:m2048m exceeds PPMd's 2047 MB maximum; refused cleanly instead of overflowing 32-bit SubAllocator offsets.
