@@ -49,6 +49,7 @@ zstd-safe = { version = "7.2", features = ["std", "legacy"] }
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
+sha3 = { version = "0.12.0", default-features = false }
 
 [build-dependencies]
 bindgen = "0.72"

@@ -52,6 +52,13 @@ struct Command {
     explicit_cmd: bool,
     /// `-y`: answer the autorun confirmation with yes.
     assume_yes: bool,
+    /// `-p<password>`: optional decryption passwords.
+    passwords: Vec<String>,
+    /// `--seckey=<path>`: optional FIPS 203 ML-KEM-1024 secret key files.
+    seckeys: Vec<String>,
+    /// `--verifykey=<path>`: optional FIPS 204 ML-DSA-87 public key file to
+    /// verify the archive signature BEFORE reading or extracting anything.
+    verifykey: Option<String>,
 }
 
 fn usage(program: &str) -> ! {
@@ -66,11 +73,14 @@ fn usage(program: &str) -> ! {
          \x20 e   extract, ignoring paths\n\
          \n\
          Options:\n\
-         \x20 -dp<path> extract into <path>\n\
-         \x20 -d<path>  the same, as the SFX modules spell it\n\
-         \x20 -s[0-2]   quieter output\n\
-         \x20 -y        confirm running a self-extracting archive's command\n\
-         \x20 --        stop parsing options\n\
+         \x20 -dp<path>        extract into <path>\n\
+         \x20 -d<path>         the same, as the SFX modules spell it\n\
+         \x20 -p<password>     decryption password\n\
+         \x20 --seckey=<file>  ML-KEM-1024 secret key for PQ-encrypted archives\n\
+         \x20 --verifykey=<f>  verify ML-DSA-87 signature before opening archive\n\
+         \x20 -s[0-2]          quieter output\n\
+         \x20 -y               confirm running a self-extracting archive's command\n\
+         \x20 --               stop parsing options\n\
          \n\
          Reads the same archives as `darc`, using the same reader.",
     );
@@ -78,26 +88,6 @@ fn usage(program: &str) -> ! {
 }
 
 /// The C's option loop, minus the Windows-only and installer-only flags.
-///
-/// The C had TWO of these, chosen by `#ifdef FREEARC_SFX` — an SFX module took
-/// `-d<path>` (`unarc.cpp:128`) and a plain `unarc` took `-dp<path>`
-/// (`unarc.cpp:181`), and neither binary knew the other's spelling. This is one
-/// binary in both roles, so it takes BOTH, and `-dp` is matched first.
-///
-/// DELIBERATE DIVERGENCE (issue #177): the SFX role now also accepts `-dp`,
-/// which the C's SFX branch read as `-d` with a path beginning `p`. That is the
-/// one thing this costs, and it is reachable as `-d./pFolder`. The alternative —
-/// honouring `-d` or `-dp` depending on which role we booted into — makes the
-/// same executable answer to different flags depending on how it was started,
-/// and breaks every script that passes `-d` to a plain `unarc`.
-///
-/// `-n` is accepted and ignored rather than refused: this build never prompts
-/// about overwriting, so it already describes what happens. Refusing it would
-/// break scripts that pass it for the C's benefit. `-y` used to be in the same
-/// position and no longer is — it now confirms an autorun. `--noarcext` joins
-/// them, and matches the C exactly: `unarc.cpp:178` sets the flag and NOTHING
-/// ever reads it, because appending `.arc` was an unimplemented TODO at the top
-/// of that file. The only change here is that it stops being a usage error.
 fn parse(args: &[String], program: &str, sfx: bool) -> Command {
     let mut cmd = if sfx { 'x' } else { '\0' };
     let mut archive = if sfx { program.to_string() } else { String::new() };
@@ -106,6 +96,9 @@ fn parse(args: &[String], program: &str, sfx: bool) -> Command {
     let mut nooptions = false;
     let mut explicit_cmd = false;
     let mut assume_yes = false;
+    let mut passwords: Vec<String> = Vec::new();
+    let mut seckeys: Vec<String> = Vec::new();
+    let mut verifykey: Option<String> = None;
     let mut rest: Vec<&String> = Vec::new();
 
     for a in args {
@@ -116,18 +109,7 @@ fn parse(args: &[String], program: &str, sfx: bool) -> Command {
                 "-e" => (cmd, explicit_cmd) = ('e', true),
                 "-x" => (cmd, explicit_cmd) = ('x', true),
                 "-t" => (cmd, explicit_cmd) = ('t', true),
-                // `-y` was accepted and ignored, and still is for EXTRACTION --
-                // this build never prompts about overwriting. It now also
-                // answers the one question this build does ask, the autorun
-                // confirmation, which is the nearest honest reading of it.
                 "-y" => assume_yes = true,
-                // Still accepted and ignored. `-n` declines a prompt that is
-                // not shown, which is what happens anyway, and `-o+`/`-o-`
-                // choose an overwrite policy where this always overwrites.
-                // Refusing them would break callers that pass them for the C's
-                // benefit -- `Tests/sfx-roundtrip.sh` passes `-o+`, and
-                // rejecting it made every method in that harness report
-                // "unarc failed".
                 "-n" | "--noarcext" => {}
                 s if s.starts_with("-o") => {}
                 "-s" | "-s1" => silent = 1,
@@ -135,11 +117,14 @@ fn parse(args: &[String], program: &str, sfx: bool) -> Command {
                 "-s2" => silent = 2,
                 "--" => nooptions = true,
                 // `-dp` BEFORE `-d`: `-dpFolder` is the plain-unarc spelling and
-                // means Folder, not pFolder. A match arm order, not a
-                // longest-prefix search -- put these the other way round and
-                // the bug this fixes comes straight back.
+                // means Folder, not pFolder.
                 s if s.starts_with("-dp") => outpath = s[3..].to_string(),
                 s if s.starts_with("-d") => outpath = s[2..].to_string(),
+                s if s.starts_with("-p") && s.len() > 2 => passwords.push(s[2..].to_string()),
+                s if s.starts_with("--seckey=") => seckeys.push(s["--seckey=".len()..].to_string()),
+                s if s.starts_with("--verifykey=") => {
+                    verifykey = Some(s["--verifykey=".len()..].to_string());
+                }
                 _ => usage(program),
             }
             continue;
@@ -163,20 +148,20 @@ fn parse(args: &[String], program: &str, sfx: bool) -> Command {
     if archive.is_empty() || !matches!(cmd, 'l' | 'v' | 't' | 'x' | 'e') {
         usage(program);
     }
-    Command { cmd, archive, outpath, silent, explicit_cmd, assume_yes }
+    Command {
+        cmd,
+        archive,
+        outpath,
+        silent,
+        explicit_cmd,
+        assume_yes,
+        passwords,
+        seckeys,
+        verifykey,
+    }
 }
 
 /// Are we an SFX module — that is, does our own executable end in an archive?
-///
-/// `current_exe` rather than `argv[0]`: `argv[0]` is whatever the caller chose
-/// to say, and a shell can set it to anything. What matters is the file the
-/// kernel actually loaded.
-///
-/// A plain `unarc` has no footer descriptor in its last bytes, so this is false
-/// and the CLI takes over. Deliberately quiet on every error — an unreadable
-/// `/proc/self/exe`, a stripped binary, a permission problem — because "this is
-/// not an SFX" is the right answer to all of them, and a diagnostic here would
-/// fire on every ordinary `unarc x foo.arc`.
 fn appended_archive() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let pw = Passwords::default();
@@ -192,12 +177,36 @@ fn main() {
     let sfx = appended_archive();
     let c = parse(&argv[1..], sfx.as_deref().unwrap_or(&program), sfx.is_some());
 
-    // No password support yet: the C's SFX modules prompt, and this build has
-    // no console prompt. An encrypted archive therefore fails at the block that
-    // needs a key, with the same diagnosis `darc` gives, rather than silently
-    // extracting nothing.
-    let pw = Passwords::default();
     let path = std::path::Path::new(&c.archive);
+
+    // Enforce ML-DSA-87 signature verification BEFORE reading or extracting any archive bytes.
+    if let Some(vk_path) = &c.verifykey {
+        let vk = match darc_arc::signature::load_public_key(std::path::Path::new(vk_path)) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("ERROR: --verifykey={vk_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = darc_arc::signature::verify_archive_file(path, &vk) {
+            eprintln!("ERROR: {}: signature verification failed: {e}", c.archive);
+            std::process::exit(2);
+        }
+    }
+
+    let mut pw = Passwords::default();
+    for p in &c.passwords {
+        pw.unpack.push(darc_arc::encryption::password_bytes(p));
+    }
+    for sk_path in &c.seckeys {
+        match darc_arc::encryption::load_mlkem_secret_key(std::path::Path::new(sk_path)) {
+            Ok(seed) => pw.seckeys.push(seed),
+            Err(e) => {
+                eprintln!("ERROR: --seckey={sk_path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     let info = match archive::read_info(path, &pw) {
         Ok(i) => i,

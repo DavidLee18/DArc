@@ -73,6 +73,14 @@ pub const OPTIONS: &[OptionDef] = &[
     OptionDef { short: "kf", long: "keyfile", param: Some("KEYFILE") },
     OptionDef { short: "op", long: "OldPassword", param: Some("PASSWORD") },
     OptionDef { short: "okf", long: "OldKeyfile", param: Some("KEYFILE") },
+    // Post-quantum public-key encryption (FIPS 203 ML-KEM-1024) and signing
+    // (FIPS 204 ML-DSA-87) options — long-only so they never collide with
+    // FreeArc short-option prefixes.
+    OptionDef { short: "", long: "pubkey", param: Some("FILE") },
+    OptionDef { short: "", long: "hpubkey", param: Some("FILE") },
+    OptionDef { short: "", long: "seckey", param: Some("FILE") },
+    OptionDef { short: "", long: "signkey", param: Some("FILE") },
+    OptionDef { short: "", long: "verifykey", param: Some("FILE") },
     OptionDef { short: "w", long: "workdir", param: Some("DIRECTORY") },
     OptionDef { short: "", long: "create-in-workdir", param: None },
     OptionDef { short: "sc", long: "charset", param: Some("CHARSETS") },

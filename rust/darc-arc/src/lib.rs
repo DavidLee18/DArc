@@ -60,6 +60,8 @@ pub mod extract;
 /// `-DFREEARC_NOURL` turns off the C's URL support.
 #[cfg(feature = "url")]
 pub mod fetch;
+#[cfg(feature = "url")]
+pub mod pq_tls;
 pub mod external;
 pub mod filter;
 pub mod filetype;
@@ -73,6 +75,7 @@ pub mod options;
 pub mod passwords;
 pub mod pipe;
 pub mod recovery;
+pub mod signature;
 pub mod sort;
 pub mod timefmt;
 pub mod toml_table;

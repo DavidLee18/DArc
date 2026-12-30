@@ -48,11 +48,17 @@ Attribution only; no source-provision or notice-propagation duty.
 | `crc32fast` | MIT OR Apache-2.0 |
 | `lz4_flex` | MIT |
 | `zstd-safe` / `zstd-sys` | BSD-3-Clause (bundles Facebook's zstd) |
-| RustCrypto (`aes`, `sha2`, `hmac`, `pbkdf2`, `blowfish`, `serpent`, `twofish`, `cipher`) | MIT OR Apache-2.0 |
+| RustCrypto (`aes`, `aes-gcm`, `sha2`, `sha3`, `hmac`, `pbkdf2`, `argon2`, `ml-kem`, `ml-dsa`, `blowfish`, `serpent`, `twofish`, `cipher`, `subtle`, `zeroize`) | MIT OR Apache-2.0 |
+| `base64` | MIT OR Apache-2.0 |
 | 7-Zip SDK derivation in `rust/darc-lzma` | BSD-3-Clause — see `rust/darc-lzma/PROVENANCE.md` |
 | `toml`, `toml_parser`, `toml_datetime`, `serde_spanned` | MIT OR Apache-2.0 |
 | `serde`, `serde_core`, `serde_derive`, `syn` | MIT OR Apache-2.0 |
 | `winnow` | MIT |
+
+The post-quantum cryptography crates (`sha3`, `argon2`, `aes-gcm`, `ml-kem`,
+`ml-dsa`, `subtle`, `zeroize`, `base64`) are all pure Rust under
+`MIT OR Apache-2.0` (one-way compatible with GPLv3, no C/CMake/Go build
+dependencies, and no `NOTICE` files).
 
 `toml` and `serde` arrived with `darc.toml`, which replaced `arc.ini`. Nine
 crates are new — the four `toml`, the four `serde`, and `winnow`, the parser

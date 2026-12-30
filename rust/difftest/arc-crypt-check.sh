@@ -120,140 +120,189 @@ extract_and_compare() {
 
 build_tree "$W/src"
 
-# The last spec writes the OLD format on purpose: "-ae aes:h0" overrides the
-# ":h1" the command line inserts, which is the only way to exercise the legacy
-# key decoding now that nothing writes it by default.
+# ── Reference writes (all legacy formats) -> Port reads ──────────────────────
+# Every legacy algorithm, including :h0, <256-bit keys, and Blowfish, MUST
+# remain readable by the port.
 for m in -m0 -m1 -m4 -m9; do
   for spec in "-pSECRET" "-hpSECRET" "-pDATAPW -hpHEADPW" "-pSECRET -aeaes:h0"; do
-    # ── the port writes, the reference reads ─────────────────────────────
-    checked=$((checked + 1))
-    rm -f "$W/port.arc"
-    ( cd "$W/src" && $PORT a --nodates -r -y "$m" $spec "$W/port.arc" . ) >/dev/null 2>&1
-    if [ ! -f "$W/port.arc" ]; then
-      echo "  FAIL [$m $spec]: the port wrote no archive"; fail=$((fail + 1)); continue
-    fi
-    if ! saw 'All OK' "$REF" t $spec "$W/port.arc"; then
-      echo "  FAIL [$m $spec]: the reference cannot test the port's archive"
-      fail=$((fail + 1))
-    elif ! extract_and_compare "$REF" "$W/port.arc" $spec; then
-      echo "  FAIL [$m $spec]: the reference extracted the port's archive to different bytes"
-      fail=$((fail + 1))
-    fi
-
-    # ── the reference writes, the port reads ─────────────────────────────
     checked=$((checked + 1))
     rm -f "$W/ref.arc"
     ( cd "$W/src" && "$REF" a --nodates -r -y "$m" $spec "$W/ref.arc" . ) >/dev/null 2>&1
     if [ ! -f "$W/ref.arc" ]; then
-      echo "  FAIL [$m $spec]: the reference wrote no archive"; fail=$((fail + 1)); continue
+      echo "  FAIL [REF->PORT $m $spec]: the reference wrote no archive"; fail=$((fail + 1)); continue
     fi
-    if ! saw 'All OK' $PORT t $spec "$W/ref.arc"; then
-      echo "  FAIL [$m $spec]: the port cannot test the reference's archive"
+    if ! saw 'All OK' "$PORT" t $spec "$W/ref.arc"; then
+      echo "  FAIL [REF->PORT $m $spec]: the port cannot test the reference's archive"
       fail=$((fail + 1))
     elif ! extract_and_compare "$PORT" "$W/ref.arc" $spec; then
-      echo "  FAIL [$m $spec]: the port extracted the reference's archive to different bytes"
+      echo "  FAIL [REF->PORT $m $spec]: the port extracted the reference's archive to different bytes"
       fail=$((fail + 1))
     fi
   done
 done
 
-# Every cipher and mode, both directions. `-ae` is the option; the port must
-# agree with the reference on the default key size for each, which is where
-# blowfish's 448-bit outlier and the aes/serpent/twofish 256 live.
 for ae in aes aes-128 aes-192 blowfish serpent twofish aes/cfb blowfish/cfb serpent/cfb twofish/cfb; do
-  checked=$((checked + 2))
-  rm -f "$W/port.arc" "$W/ref.arc"
-  ( cd "$W/src" && $PORT a --nodates -r -y -m1 -ae"$ae" -pSECRET "$W/port.arc" . ) >/dev/null 2>&1
+  checked=$((checked + 1))
+  rm -f "$W/ref.arc"
   ( cd "$W/src" && "$REF" a --nodates -r -y -m1 -ae"$ae" -pSECRET "$W/ref.arc" . ) >/dev/null 2>&1
-  if ! saw 'All OK' "$REF" t -pSECRET "$W/port.arc"; then
-    echo "  FAIL [-ae $ae]: the reference cannot read the port's archive"; fail=$((fail + 1))
-  fi
-  if ! saw 'All OK' $PORT t -pSECRET "$W/ref.arc"; then
-    echo "  FAIL [-ae $ae]: the port cannot read the reference's archive"; fail=$((fail + 1))
+  if ! saw 'All OK' "$PORT" t -pSECRET "$W/ref.arc"; then
+    echo "  FAIL [REF->PORT -ae $ae]: the port cannot read the reference's archive"; fail=$((fail + 1))
   fi
 done
 
-# The two hex decodings must be distinguishable and NOT interchangeable. An
-# archive written with :h0 and one written with :h1 differ only in that
-# parameter and in which bytes the same key hex decodes to, so this is the one
-# check that separates them.
-checked=$((checked + 2))
-rm -f "$W/h1.arc" "$W/h0.arc"
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET            "$W/h1.arc" . ) >/dev/null 2>&1
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET -aeaes:h0  "$W/h0.arc" . ) >/dev/null 2>&1
-if ! saw ':h1' "$REF" lt -pSECRET "$W/h1.arc"; then
-  echo "  FAIL: the default archive does not record :h1"; fail=$((fail + 1))
+# ── Port writes (explicit PQ-safe 256-bit PBKDF2) -> Reference reads ─────────
+# Deliberate divergence #9: the port's default `-p` now writes AES-256-GCM AEAD
+# + Argon2id, which the pre-PQ Haskell reference does not implement. Explicit
+# 256-bit PBKDF2 chains (`-ae aes/ctr:n210000`, `serpent/ctr:n210000`, etc.)
+# remain cross-decryptable with the reference.
+for m in -m0 -m1 -m4 -m9; do
+  for spec in "-pSECRET -aeaes/ctr:n210000" "-hpSECRET -aeaes/ctr:n210000" "-pDATAPW -hpHEADPW -aeaes/ctr:n210000"; do
+    checked=$((checked + 1))
+    rm -f "$W/port.arc"
+    ( cd "$W/src" && "$PORT" a --nodates -r -y "$m" $spec "$W/port.arc" . ) >/dev/null 2>&1
+    if [ ! -f "$W/port.arc" ]; then
+      echo "  FAIL [PORT->REF $m $spec]: the port wrote no archive"; fail=$((fail + 1)); continue
+    fi
+    if ! saw 'All OK' "$REF" t $spec "$W/port.arc"; then
+      echo "  FAIL [PORT->REF $m $spec]: the reference cannot test the port's archive"
+      fail=$((fail + 1))
+    elif ! extract_and_compare "$REF" "$W/port.arc" $spec; then
+      echo "  FAIL [PORT->REF $m $spec]: the reference extracted the port's archive to different bytes"
+      fail=$((fail + 1))
+    fi
+  done
+done
+
+for ae in aes/ctr:n210000 aes/cfb:n210000 serpent/ctr:n210000 serpent/cfb:n210000 twofish/ctr:n210000 twofish/cfb:n210000 aes/ctr:n1000; do
+  checked=$((checked + 1))
+  rm -f "$W/port.arc"
+  ( cd "$W/src" && "$PORT" a --nodates -r -y -m1 -ae"$ae" -pSECRET "$W/port.arc" . ) >/dev/null 2>&1
+  if ! saw 'All OK' "$REF" t -pSECRET "$W/port.arc"; then
+    echo "  FAIL [PORT->REF -ae $ae]: the reference cannot read the port's archive"; fail=$((fail + 1))
+  fi
+done
+
+# ── Port PQ defaults: AES-256-GCM AEAD + Argon2id + :h1 ──────────────────────
+for m in -m0 -m1 -m4; do
+  for spec in "-pSECRET" "-hpSECRET" "-pDATAPW -hpHEADPW"; do
+    checked=$((checked + 1))
+    rm -f "$W/pq.arc"
+    ( cd "$W/src" && "$PORT" a --nodates -r -y "$m" $spec "$W/pq.arc" . ) >/dev/null 2>&1
+    if [ ! -f "$W/pq.arc" ]; then
+      echo "  FAIL [PQ $m $spec]: wrote no archive"; fail=$((fail + 1)); continue
+    fi
+    if ! saw 'aes-256/gcm:a65536:t3:l1:r0:h1:' "$PORT" lt $spec "$W/pq.arc"; then
+      echo "  FAIL [PQ $m $spec]: default archive does not use AES-256-GCM + Argon2id + :h1"
+      fail=$((fail + 1))
+    elif ! saw 'All OK' "$PORT" t $spec "$W/pq.arc"; then
+      echo "  FAIL [PQ $m $spec]: port cannot test its own PQ archive"
+      fail=$((fail + 1))
+    elif ! extract_and_compare "$PORT" "$W/pq.arc" $spec; then
+      echo "  FAIL [PQ $m $spec]: extracted bytes differ"
+      fail=$((fail + 1))
+    fi
+  done
+done
+
+# Single-bit ciphertext tampering MUST fail AEAD authentication on AES-256-GCM.
+checked=$((checked + 1))
+rm -f "$W/gcm.arc" "$W/gcm-tampered.arc"
+( cd "$W/src" && "$PORT" a --nodates -r -y -m0 -pSECRET "$W/gcm.arc" . ) >/dev/null 2>&1
+cp "$W/gcm.arc" "$W/gcm-tampered.arc"
+# Flip one byte inside the encrypted data block (offset 100 is well inside the
+# 200 KB encrypted data payload, past the 8-byte header + descriptor).
+dd if=/dev/zero bs=1 count=1 seek=100 conv=notrunc of="$W/gcm-tampered.arc" 2>/dev/null
+if cmp -s "$W/gcm.arc" "$W/gcm-tampered.arc"; then
+  printf '\xff' | dd bs=1 count=1 seek=100 conv=notrunc of="$W/gcm-tampered.arc" 2>/dev/null
 fi
-if saw ':h1' "$REF" lt -pSECRET "$W/h0.arc"; then
-  echo "  FAIL: -ae aes:h0 still recorded :h1, so the override is ignored"
+if "$PORT" t -pSECRET -op- "$W/gcm-tampered.arc" >/dev/null 2>&1; then
+  echo "  FAIL [AEAD tamper]: tampered AES-256-GCM archive was ACCEPTED"
   fail=$((fail + 1))
 fi
 
-# The PBKDF2 iteration count. ENCRYPTION_METHOD's constructor default moved from
-# FreeArc's 1000 to OWASP's 210000 for PBKDF2-HMAC-SHA512, and it has to move on
-# both sides at once -- the two binaries would still cross-decrypt if only one
-# had moved, because each archive names its own count and the reader obeys it.
-# So a mismatch here is invisible to every other row: it would simply mean one
-# binary writes weak archives.
-checked=$((checked + 2))
-for bin in "$PORT" "$REF"; do
-  rm -f "$W/n.arc"
-  ( cd "$W/src" && "$bin" a --nodates -r -y -m0 -pSECRET "$W/n.arc" . ) >/dev/null 2>&1
-  if ! saw ':n210000:' "$REF" lt -pSECRET "$W/n.arc"; then
-    echo "  FAIL: $(basename "$bin") did not write the default iteration count"
-    "$REF" lt -pSECRET "$W/n.arc" 2>/dev/null | grep '^\*' | head -1
+# Weak / non-PQ algorithms MUST be refused for writing (exit non-zero, no file).
+for weak in aes-128 aes-192 aes-128/gcm blowfish blowfish/cfb serpent-128 twofish-192 aes:h0; do
+  checked=$((checked + 1))
+  rm -f "$W/weak.arc"
+  if ( cd "$W/src" && "$PORT" a --nodates -r -y -m0 -ae"$weak" -pSECRET "$W/weak.arc" . ) >/dev/null 2>&1; then
+    echo "  FAIL [PQ write policy]: weak algorithm -ae$weak was ACCEPTED"
+    fail=$((fail + 1))
+  elif [ -f "$W/weak.arc" ]; then
+    echo "  FAIL [PQ write policy]: refused -ae$weak still left an archive on disk"
     fail=$((fail + 1))
   fi
 done
 
-# An explicit count still wins, and an archive carrying one is read with IT and
-# not with the default -- which is what keeps every archive written before the
-# default moved readable. Cross-decrypted, so both sides are checked.
-checked=$((checked + 2))
-rm -f "$W/n1000.arc"
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET -aeaes:n1000 "$W/n1000.arc" . ) >/dev/null 2>&1
-if ! saw ':n1000:' "$REF" lt -pSECRET "$W/n1000.arc"; then
-  echo "  FAIL: -ae aes:n1000 did not reach the archive"; fail=$((fail + 1))
+# ── FIPS 203 ML-KEM-1024 public-key encryption ───────────────────────────────
+checked=$((checked + 3))
+"$PORT" keygen --type=mlkem "$W/kem" >/dev/null 2>&1
+"$PORT" keygen --type=mlkem "$W/kem-wrong" >/dev/null 2>&1
+rm -f "$W/kem.arc"
+( cd "$W/src" && "$PORT" a --nodates -r -y -m1 --hpubkey="$W/kem.pub" "$W/kem.arc" . ) >/dev/null 2>&1
+if [ ! -f "$W/kem.arc" ] || ! extract_and_compare "$PORT" "$W/kem.arc" --seckey="$W/kem.sec"; then
+  echo "  FAIL [ML-KEM-1024]: public-key encrypt/decrypt round-trip failed"
+  fail=$((fail + 1))
 fi
-if ! saw 'All OK' "$REF" t -pSECRET "$W/n1000.arc"; then
-  echo "  FAIL: the reference cannot read an archive with a non-default count"
+if "$PORT" t --seckey="$W/kem-wrong.sec" "$W/kem.arc" >/dev/null 2>&1; then
+  echo "  FAIL [ML-KEM-1024]: wrong secret key was ACCEPTED"
+  fail=$((fail + 1))
+fi
+if "$PORT" t "$W/kem.arc" >/dev/null 2>&1; then
+  echo "  FAIL [ML-KEM-1024]: missing secret key was ACCEPTED"
   fail=$((fail + 1))
 fi
 
-# A wrong password must be REFUSED, not decoded into garbage, in both
-# directions. `-p-` forbids prompting, so a hung read is not mistaken for a
-# refusal.
+# ── FIPS 204 ML-DSA-87 signing & verification ────────────────────────────────
+checked=$((checked + 3))
+"$PORT" keygen --type=mldsa "$W/sig" >/dev/null 2>&1
+rm -f "$W/signed.arc" "$W/signed-tampered.arc"
+( cd "$W/src" && "$PORT" a --nodates -r -y -m1 --signkey="$W/sig.sec" "$W/signed.arc" . ) >/dev/null 2>&1
+if ! "$PORT" verify --verifykey="$W/sig.pub" "$W/signed.arc" >/dev/null 2>&1; then
+  echo "  FAIL [ML-DSA-87]: valid signature failed verify"
+  fail=$((fail + 1))
+fi
+if ! extract_and_compare "$PORT" "$W/signed.arc" --verifykey="$W/sig.pub"; then
+  echo "  FAIL [ML-DSA-87]: extract with --verifykey failed"
+  fail=$((fail + 1))
+fi
+cp "$W/signed.arc" "$W/signed-tampered.arc"
+printf '\x55' | dd bs=1 count=1 seek=40 conv=notrunc of="$W/signed-tampered.arc" 2>/dev/null
+if cmp -s "$W/signed.arc" "$W/signed-tampered.arc"; then
+  printf '\xaa' | dd bs=1 count=1 seek=40 conv=notrunc of="$W/signed-tampered.arc" 2>/dev/null
+fi
+if "$PORT" verify --verifykey="$W/sig.pub" "$W/signed-tampered.arc" >/dev/null 2>&1; then
+  echo "  FAIL [ML-DSA-87]: tampered archive passed verify"
+  fail=$((fail + 1))
+fi
+
+# A wrong password must be REFUSED, not decoded into garbage, in both directions.
 for m in -m0 -m4; do
   checked=$((checked + 2))
   rm -f "$W/port.arc"
-  ( cd "$W/src" && $PORT a --nodates -r -y "$m" -pRIGHT "$W/port.arc" . ) >/dev/null 2>&1
+  ( cd "$W/src" && "$PORT" a --nodates -r -y "$m" -pRIGHT -aeaes/ctr:n210000 "$W/port.arc" . ) >/dev/null 2>&1
   if "$REF" t -pWRONG -op- "$W/port.arc" >/dev/null 2>&1; then
     echo "  FAIL [$m]: the reference ACCEPTED a wrong password on the port's archive"
     fail=$((fail + 1))
   fi
-  if $PORT t -pWRONG -op- "$W/port.arc" >/dev/null 2>&1; then
+  if "$PORT" t -pWRONG -op- "$W/port.arc" >/dev/null 2>&1; then
     echo "  FAIL [$m]: the port ACCEPTED a wrong password on its own archive"
     fail=$((fail + 1))
   fi
 done
 
-echo "arc encryption: $checked cross-decryptions, $fail failing"
+echo "arc encryption: $checked checks, $fail failing"
 [ "$fail" -eq 0 ] || exit 1
 [ "$checked" -gt 0 ] || { echo "nothing was compared" >&2; exit 1; }
 
 # ── the comparison must be able to fail ─────────────────────────────────────
-# Everything above passes if -p is silently ignored on BOTH sides: the archives
-# would round-trip perfectly and be plaintext. Three properties rule that out.
-
 rm -f "$W/enc.arc" "$W/plain.arc"
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET "$W/enc.arc" . )  >/dev/null 2>&1
-( cd "$W/src" && $PORT a --nodates -r -y -m0          "$W/plain.arc" . ) >/dev/null 2>&1
+( cd "$W/src" && "$PORT" a --nodates -r -y -m0 -pSECRET "$W/enc.arc" . )  >/dev/null 2>&1
+( cd "$W/src" && "$PORT" a --nodates -r -y -m0          "$W/plain.arc" . ) >/dev/null 2>&1
 
 # 1. The marker must be findable in the unencrypted archive and absent from the
-#    encrypted one. Checking only the second half would pass on an empty file.
+#    encrypted one.
 if ! grep -aq 'MARKER-PLAINTEXT' "$W/plain.arc"; then
-  echo "SELF-TEST FAILED: the marker is not in the UNENCRYPTED archive either," >&2
-  echo "so its absence from the encrypted one proves nothing" >&2
+  echo "SELF-TEST FAILED: the marker is not in the UNENCRYPTED archive either" >&2
   exit 1
 fi
 if grep -aq 'MARKER-PLAINTEXT' "$W/enc.arc"; then
@@ -261,12 +310,11 @@ if grep -aq 'MARKER-PLAINTEXT' "$W/enc.arc"; then
   exit 1
 fi
 
-# 2. The stored method must name a salt and a check code and must NOT carry a
-#    key. A `:k` in an archive is the key sitting next to the ciphertext.
-methods="$("$REF" lt -pSECRET "$W/enc.arc" 2>/dev/null)"
+# 2. The stored method must name aes-256/gcm, a salt and check code, and NO key.
+methods="$("$PORT" lt -pSECRET "$W/enc.arc" 2>/dev/null)"
 case "$methods" in
-  *aes-256/ctr*) ;;
-  *) echo "SELF-TEST FAILED: no encryption method in the stored block table" >&2
+  *aes-256/gcm*) ;;
+  *) echo "SELF-TEST FAILED: no aes-256/gcm method in the stored block table" >&2
      echo "$methods" >&2; exit 1 ;;
 esac
 case "$methods" in
@@ -283,33 +331,25 @@ if grep -aq ':k' <<< "$methods"; then
   exit 1
 fi
 
-# 3. Two encryptions of the same input must differ -- a fixed salt or IV would
-#    make every row above pass while reusing a keystream across archives.
+# 3. Two encryptions of the same input must differ (fresh salt + nonce).
 rm -f "$W/e1.arc" "$W/e2.arc"
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET "$W/e1.arc" . ) >/dev/null 2>&1
-( cd "$W/src" && $PORT a --nodates -r -y -m0 -pSECRET "$W/e2.arc" . ) >/dev/null 2>&1
+( cd "$W/src" && "$PORT" a --nodates -r -y -m0 -pSECRET "$W/e1.arc" . ) >/dev/null 2>&1
+( cd "$W/src" && "$PORT" a --nodates -r -y -m0 -pSECRET "$W/e2.arc" . ) >/dev/null 2>&1
 if cmp -s "$W/e1.arc" "$W/e2.arc"; then
-  echo "SELF-TEST FAILED: two encryptions of the same input are identical," >&2
-  echo "so the salt and IV are not being drawn fresh" >&2
+  echo "SELF-TEST FAILED: two encryptions of the same input are identical" >&2
   exit 1
 fi
 
-# 4. The fix must CHANGE something. Both formats round-trip, so every row above
-#    would pass if ":h1" were parsed and then ignored -- the failure this whole
-#    parameter exists to prevent. Encrypt one block with each decoding, from the
-#    SAME key and IV, and require different bytes.
-h1_out=$($PORT crypt-probe h1 2>/dev/null)
-h0_out=$($PORT crypt-probe h0 2>/dev/null)
+# 4. The legacy vs :h1 hex decoding probe must still produce different bytes.
+h1_out=$("$PORT" crypt-probe h1 2>/dev/null)
+h0_out=$("$PORT" crypt-probe h0 2>/dev/null)
 if [ -z "$h1_out" ] || [ -z "$h0_out" ]; then
-  echo "SELF-TEST FAILED: the crypt-probe produced nothing, so the two hex" >&2
-  echo "decodings were never compared" >&2
+  echo "SELF-TEST FAILED: the crypt-probe produced nothing" >&2
   exit 1
 fi
 if [ "$h1_out" = "$h0_out" ]; then
-  echo "SELF-TEST FAILED: the corrected and legacy hex decodings produce the" >&2
-  echo "same ciphertext from the same key, so :h1 is being ignored" >&2
+  echo "SELF-TEST FAILED: the corrected and legacy hex decodings produce the same ciphertext" >&2
   exit 1
 fi
 
-echo "the Rust arc encrypts and decrypts exactly as the Haskell one does,"
-echo "in both the corrected and the legacy hex format"
+echo "post-quantum encryption, ML-KEM-1024, ML-DSA-87, and legacy read compatibility all verified"

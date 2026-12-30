@@ -78,6 +78,32 @@ The C reference's `C_PPMD.cpp:130` clamps nothing (`if (_mem==0) return;`), so
 (including `big-lzma-d64m-ld1m`'s warning path). Gated in `memlimit.rs`,
 `method.rs`, `ppmd/mod.rs`, and `rust/difftest/arc-golden-check.sh`.
 
+A ninth upgrades **all cryptographic primitives, defaults, and TLS to
+post-quantum security** while preserving read-only compatibility for legacy
+archives:
+
+* **Default encryption is chunked streaming AES-256-GCM AEAD + Argon2id**
+  (`aes-256/gcm:a65536:t3:l1:r0:h1`), eliminating the malleability of legacy
+  CTR/CFB modes and providing 128-bit post-quantum confidentiality against
+  Grover's algorithm plus memory-hard password derivation, constant-time check
+  codes (`subtle`), and secret zeroization (`zeroize`).
+* **Weak algorithms are refused for new writes** (exit 2, no archive written):
+  Blowfish (64-bit block), keys `< 256` bits (`aes-128`, `aes-192`, etc.), and
+  broken legacy hex (`:h0`). Legacy archives using any of them remain fully
+  readable (`REF -> PORT`), and explicit 256-bit PBKDF2 (`-ae aes/ctr:n210000`)
+  remains cross-decryptable with older readers.
+* **NIST FIPS 203 ML-KEM-1024** public-key encryption (`darc keygen --type=mlkem`,
+  `--pubkey`, `--hpubkey`, `--seckey`, optional hybrid with `-p`) and **NIST
+  FIPS 204 ML-DSA-87 + FIPS 202 SHA3-512** archive signing & verification
+  (`darc keygen --type=mldsa`, `darc sign`, `darc verify`, `--signkey`,
+  `--verifykey` in both `darc` and `unarc`). Signed archives append a trailing
+  `DARCSIG1` envelope; unsigned archives are byte-identical.
+* **Post-quantum TLS 1.3 for `--original https://...`**: pure-Rust
+  `X25519MLKEM768`, `MLKEM1024`, and `MLKEM768` key exchange groups with
+  256-bit-only cipher suites (zero 128-bit suites) on top of `rustls`/`ring`.
+* **SREP internal chunk digest upgraded to FIPS 202 SHA3-512** (with `Hash::Sha3_512`
+  added alongside read-only verification for legacy MD5/SHA-1/SHA-512).
+
 **The port is finished: the archiver is Rust, end to end.** Rust ~78,000 lines
 (every codec, the crypto, the `.7z` reader, SREP, and the whole application
 layer). **No C++ is on any shipped path any more**, and none is compiled into

@@ -46,6 +46,8 @@ darc-crypto = { path = "../darc-crypto" }
 # without an OpenSSL or a system trust store on the far side. MIT OR Apache-2.0,
 # so GPLv3-compatible; see THIRD-PARTY.md.
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"], optional = true }
+zeroize = { version = "1.9", features = ["alloc"] }
 toml = { version = "1.1.4", default-features = false, features = ["parse", "preserve_order", "serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 
@@ -53,4 +55,4 @@ serde = { version = "1.0.229", features = ["derive"] }
 # On by default, and switchable off the way `-DFREEARC_NOURL` switches off the
 # C's URL support: without it `--original` takes local paths only.
 default = ["url"]
-url = ["dep:ureq"]
+url = ["dep:ureq", "dep:rustls"]

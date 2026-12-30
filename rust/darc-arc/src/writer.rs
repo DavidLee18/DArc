@@ -263,6 +263,10 @@ pub struct Writer<W = std::io::Cursor<Vec<u8>>> {
     dir: Vec<String>,
     /// `opt_headers_password` — likewise for the directory and footer blocks.
     headers_password: Vec<u8>,
+    /// Optional ML-KEM-1024 public encapsulation key for data blocks (`--pubkey`).
+    data_pubkey: Option<Vec<u8>>,
+    /// Optional ML-KEM-1024 public encapsulation key for directory/footer blocks (`--hpubkey`).
+    headers_pubkey: Option<Vec<u8>>,
     /// `--autorun` — this port's own footer field. Empty writes nothing at all.
     autorun: String,
     /// Whether an SFX module was prepended, so a caller can refuse an
@@ -509,10 +513,18 @@ impl<W> Writer<W> {
             encryption_algorithm: algorithm,
             data_password,
             headers_password,
+            data_pubkey: None,
+            headers_pubkey: None,
             dir: default_dir_compressor(),
             autorun: String::new(),
             has_sfx: false,
         }
+    }
+
+    /// Attach optional ML-KEM-1024 public encapsulation keys for data and header blocks.
+    pub fn set_pubkeys(&mut self, data_pubkey: Option<Vec<u8>>, headers_pubkey: Option<Vec<u8>>) {
+        self.data_pubkey = data_pubkey;
+        self.headers_pubkey = headers_pubkey;
     }
 
     /// Record the command an SFX module should run after extracting itself.
@@ -534,6 +546,19 @@ impl<W> Writer<W> {
         }
     }
 
+    fn pubkey_for(&self, block_type: BlockType) -> Option<&[u8]> {
+        match block_type {
+            BlockType::Data => self.data_pubkey.as_deref(),
+            BlockType::Dir | BlockType::Footer => self.headers_pubkey.as_deref(),
+            BlockType::Header
+            | BlockType::Descr
+            | BlockType::Recovery
+            | BlockType::Unknown
+            | BlockType::Unknown2
+            | BlockType::Unknown3 => None,
+        }
+    }
+
     fn encryption_for(
         &self,
         block_type: BlockType,
@@ -546,10 +571,11 @@ impl<W> Writer<W> {
                 )))
             }
         };
-        if password.is_empty() {
+        let pubkey = self.pubkey_for(block_type);
+        if password.is_empty() && pubkey.is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
-        crate::encryption::generate(&self.encryption_algorithm, password)
+        crate::encryption::generate_with_pubkey(&self.encryption_algorithm, password, pubkey)
     }
 
     pub fn pos(&self) -> u64 {
