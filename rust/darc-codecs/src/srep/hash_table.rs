@@ -49,7 +49,7 @@
 //! (Reusing VMAC would additionally have imported the ARM64 `ulong32`
 //! miscompilation that already degrades hash verification in the decoder.)
 
-use sha2::{Digest as _, Sha256};
+use sha3::{Digest as _, Sha3_512};
 
 /// `SliceHash` (`hash_table.cpp:19`) — a coarse filter for `-m5`.
 ///
@@ -494,10 +494,9 @@ impl HashTable {
 
     // -- digests ------------------------------------------------------------
 
-    /// The chunk digest: SHA-256 truncated to `DIGEST_LEN`. See the module docs
-    /// for why this replaces the C's keyed `VDigest`, and why it is not SHA-1.
+    /// The chunk digest: FIPS 202 SHA3-512 truncated to `DIGEST_LEN`.
     fn digest(buf: &[u8]) -> [u8; DIGEST_LEN] {
-        let mut h = Sha256::new();
+        let mut h = Sha3_512::new();
         h.update(buf);
         let out = h.finalize();
         let mut d = [0u8; DIGEST_LEN];

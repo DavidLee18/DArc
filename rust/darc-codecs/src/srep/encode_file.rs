@@ -63,7 +63,12 @@ pub struct HashChoice {
 }
 
 impl HashChoice {
+    /// Legacy MD5 block hash (retained for C SREP differential compatibility).
     pub const MD5: HashChoice = HashChoice { hash_num: 0, hash_seed_size: 0, hash_size: 16 };
+    /// Post-quantum SHA-512 block hash (512-bit, standard SREP tag 3).
+    pub const SHA512: HashChoice = HashChoice { hash_num: 3, hash_seed_size: 0, hash_size: 64 };
+    /// Post-quantum FIPS 202 SHA3-512 block hash (512-bit, DArc tag 6).
+    pub const SHA3_512: HashChoice = HashChoice { hash_num: 6, hash_seed_size: 0, hash_size: 64 };
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {

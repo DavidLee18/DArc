@@ -16,19 +16,25 @@
 //! Prompting is injected rather than done here, so the table can be tested
 //! without a terminal.
 
-/// The passwords a command runs with, after cooking.
+/// The passwords and post-quantum keys a command runs with, after cooking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Passwords {
-    /// `opt_data_password` — empty means data blocks are not encrypted.
+    /// `opt_data_password` — empty means data blocks are not password-encrypted.
     pub data: Vec<u8>,
     /// `opt_headers_password` — empty means directory and footer blocks are
-    /// not encrypted.
+    /// not password-encrypted.
     pub headers: Vec<u8>,
+    /// Optional FIPS 203 ML-KEM-1024 public encapsulation key for data blocks (`--pubkey`).
+    pub data_pubkey: Option<Vec<u8>>,
+    /// Optional FIPS 203 ML-KEM-1024 public encapsulation key for headers (`--hpubkey`).
+    pub headers_pubkey: Option<Vec<u8>>,
     /// The candidates tried when *reading* an encrypted block, in order.
     pub unpack: Vec<Vec<u8>>,
     /// Keyfile contents appended to each candidate while trying it. The empty
     /// keyfile is always tried as well and is not listed here.
     pub keyfiles: Vec<Vec<u8>>,
+    /// Candidate FIPS 203 ML-KEM-1024 secret seeds (`--seckey`) for decryption.
+    pub seckeys: Vec<Vec<u8>>,
     /// `dont_ask_passwords` — `-p-`, `-hp-`, `-op-` all set it, and it means a
     /// block that needs an unknown password is an error rather than a prompt.
     pub dont_ask: bool,
@@ -151,8 +157,11 @@ where
     Passwords {
         data: cook_one(dpwd),
         headers: cook_one(hpwd),
+        data_pubkey: None,
+        headers_pubkey: None,
         unpack,
         keyfiles: raw.old_keyfiles.clone(),
+        seckeys: Vec::new(),
         dont_ask: raw.dont_ask,
     }
 }

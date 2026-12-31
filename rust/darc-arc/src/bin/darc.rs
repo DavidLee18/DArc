@@ -30,12 +30,21 @@ commands:
   d         delete files from an archive     e         extract without paths
   c, ch     copy / recompress an archive     r         repair from recovery records
   k         lock an archive                  j         join archives
+  keygen    generate PQ keypair (--type=mlkem|mldsa <prefix>)
+  sign      sign an archive with FIPS 204 ML-DSA-87 (--signkey=<sec>)
+  verify    verify an archive signature (--verifykey=<pub>)
 
 options (a selection):
   -m<method>    compression method or level, e.g. -m9, -mlzma, -mtor:8m
   -mt<n>        limit compression to n threads
   -s<size>      solid block size; -s- for non-solid
-  -p<password>  encrypt; -op<password> to decrypt with an old one
+  -p<password>  encrypt (default: AES-256-GCM AEAD + Argon2id); -hp encrypts headers too
+  -ae<alg>      encryption algorithm (256-bit PQ-safe only; legacy archives stay readable)
+  --pubkey=<f>  encrypt data blocks to a FIPS 203 ML-KEM-1024 public key
+  --hpubkey=<f> encrypt headers and data to an ML-KEM-1024 public key
+  --seckey=<f>  decrypt ML-KEM-1024 blocks using this secret key
+  --signkey=<f> sign created/updated archive with an ML-DSA-87 secret key
+  --verifykey=<f> verify ML-DSA-87 archive signature before reading/extracting
   -rr[<size>]   add recovery records; -rr+ to also protect the directory
   -sfx<name>    make a self-extracting archive with that module
   --autorun<c>  and have it offer to run <c> from the extracted files
@@ -43,7 +52,7 @@ options (a selection):
   -ep<n>        how much of the path to store
   --dirs        store directory entries explicitly
   --noarcext    do not append .arc to the archive name
-  --original=<path|url>   a second copy of the archive, for `r`
+  --original=<path|url>   a second copy of the archive, for `r` (PQ TLS 1.3 over HTTPS)
 
 An archive name with no extension gets .arc appended unless --noarcext."
         .to_string()
@@ -53,7 +62,7 @@ fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         eprintln!("usage: darc <command> [options] <archive> [files...]");
-        eprintln!("commands: a u f m mf d c ch k j r l v lb lt t x e");
+        eprintln!("commands: a u f m mf d c ch k j r l v lb lt t x e keygen sign verify");
         eprintln!("`darc --help` for more.");
         std::process::exit(2);
     }
@@ -270,8 +279,13 @@ fn main() {
         }
     };
     let archive_name = match parsed.free.first() {
+        Some(a) if command == "keygen" => a.clone(),
         Some(a) => add_arc_ext(&add_ag(a)),
-        None if command == "canonize" || command == "fit" || command == "types" => {
+        None if command == "canonize"
+            || command == "fit"
+            || command == "types"
+            || command == "keygen" =>
+        {
             String::new()
         }
         None => {
@@ -313,11 +327,10 @@ fn main() {
     )));
 
     // `--type` (Cmdline.hs:515): `arc` is the only archive format there is, and
-    // anything else is refused. The message is the reference's own, verbatim,
-    // because `-t` resolves HERE rather than to `--test` and a user who typed
-    // `-tk` meaning `--keeptime` gets this and should be able to search for it.
+    // anything else is refused (except for `keygen`, where `--type` selects
+    // `mlkem` or `mldsa`).
     let archive_type = parsed.arg("type", "arc");
-    if archive_type != "arc" {
+    if command != "keygen" && archive_type != "arc" {
         eprintln!("ERROR: --type={archive_type}: only arc format is supported");
         bail(2);
     }
@@ -353,20 +366,12 @@ fn main() {
     };
 
     // An option this port does not implement must be REFUSED, not ignored.
-    //
-    // This exists because of a measured failure: `arc a -x*.dat` archived the
-    // .dat files. The option parsed, was recorded, and was never read -- so the
-    // port wrote an archive containing exactly what the user had asked to leave
-    // out, and said "All OK". Every option below is one the code actually
-    // consults; anything else stops the command.
-    //
-    // `-y`, `-i…` and `--display` are accepted and ignored deliberately: they
-    // steer prompting and progress output, not what is written.
     const HONOURED: &[&str] = &[
         "append", "arccmt", "archive-comment", "arcpath", "delete", "delfiles",
         "diskpath", "encryption", "ExcludePath", "freshen", "fullnames", "groups",
         "HeadersPassword", "keyfile", "lock", "method", "nodates", "OldKeyfile",
-        "OldPassword", "password", "recompress", "recursive", "solid", "sync",
+        "OldPassword", "password", "pubkey", "hpubkey", "seckey", "signkey", "verifykey",
+        "recompress", "recursive", "solid", "sync",
         "update", "include", "exclude", "dirs", "nodirs",
         "SizeMore", "SizeLess", "TimeBefore", "TimeAfter", "TimeNewer", "TimeOlder",
         "recovery", "volume", "sfx", "autorun", "noarcext", "charset", "original", "overwrite",
@@ -564,9 +569,34 @@ fn main() {
         _ => None,
     };
 
-    // The passwords, cooked once: the prompt must not appear twice, and both
-    // the reader and the writer need the same answer.
+    // The passwords and ML-KEM keys, cooked once: the prompt must not appear twice.
     let pw = cook_passwords(&parsed, &command);
+
+    // Inline `--verifykey=<pub>`: verify the archive's ML-DSA-87 signature
+    // BEFORE running pretest, listing, or extracting a single byte.
+    let verifykey_arg = parsed.arg("verifykey", "");
+    if !verifykey_arg.is_empty()
+        && !archive_name.is_empty()
+        && matches!(
+            command.as_str(),
+            "l" | "v" | "lb" | "lt" | "t" | "x" | "e" | "r"
+                | "u" | "f" | "d" | "ch" | "c" | "k" | "j" | "m" | "mf"
+        )
+    {
+        let vk = match darc_arc::signature::load_public_key(std::path::Path::new(verifykey_arg)) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("ERROR: --verifykey={verifykey_arg}: {e}");
+                bail(2);
+            }
+        };
+        if let Err(e) =
+            darc_arc::signature::verify_archive_file(std::path::Path::new(&archive_name), &vk)
+        {
+            eprintln!("ERROR: signature verification failed for {archive_name}: {e}");
+            bail(2);
+        }
+    }
 
     // `--pretest`: only for commands that READ an existing archive, and only
     // once the passwords are known -- an encrypted archive cannot be scanned
@@ -585,16 +615,6 @@ fn main() {
     }
 
     let path = std::path::Path::new(&archive_name);
-    // Only the read commands need an existing archive; `a` creates one.
-    // `-ba`/`--BrokenArchive` (ArhiveDirectory.hs:79): anything other than
-    // the default "-" reads the block list by SCANNING for descriptors rather
-    // than following the footer, so an archive whose footer is gone can still
-    // be listed and extracted. `-ba` bare is "0" (Cmdline.hs:128).
-    // `findReqArg o "BrokenArchive" "-" ||| "0"` (Cmdline.hs:128): absent is
-    // "-", a BARE -ba is the empty string and becomes "0". The value is only
-    // ever tested against "-" (ArhiveDirectory.hs:79), so 0 and 1 behave
-    // identically -- the option is on or off -- but the other values are still
-    // refused, as `testOption` refuses them.
     let broken = match parsed.arg("BrokenArchive", "-") {
         "" => "0",
         v => v,
@@ -614,13 +634,6 @@ fn main() {
         }
     };
 
-    // `setArcFilter (test_dirs fullFileFilter)` for the read commands: a file
-    // must match the filespecs AND pass the filter; a DIRECTORY is decided by
-    // `x_include_dirs` alone and never consults either.
-    //
-    // The filespecs default to `["*"]` (aDEFAULT_FILESPECS), and whether they
-    // were defaulted is itself an input to `x_include_dirs` -- `arc l x.arc`
-    // lists directories and `arc l x.arc '*.txt'` does not.
     let add_specs: Vec<String> =
         expand(&parsed.free.iter().skip(1).cloned().collect::<Vec<_>>(), "filespecs");
     let read_specs: Vec<String> = add_specs.clone();
@@ -642,6 +655,9 @@ fn main() {
     };
 
     let code = match command.as_str() {
+        "keygen" => run_keygen(&archive_name, &parsed),
+        "sign" => run_sign(path, &parsed),
+        "verify" => run_verify(path, &parsed),
         "l" | "v" | "lb" | "lt" => {
             let info = open_existing();
             let selected: Vec<Entry> =
@@ -1875,15 +1891,33 @@ fn add(
     // grouping says, so -m0 -s- is still one block.
 
 
-    // The encryption algorithm, canonicalised the way Cmdline.hs:529 does it
-    // before it can reach a block: `-ae aes` becomes `aes-256/ctr:n1000:r0`.
+    // Validate `--signkey` upfront so a missing or malformed signing key fails
+    // immediately without spending time compressing.
+    let sign_seed = match parsed.arg("signkey", "") {
+        "" => None,
+        sk_path => match darc_arc::signature::load_secret_key(std::path::Path::new(sk_path)) {
+            Ok(seed) => Some(seed),
+            Err(e) => {
+                eprintln!("ERROR: --signkey={sk_path}: {e}");
+                return 2;
+            }
+        },
+    };
+
+    // The encryption algorithm: defaults to post-quantum AES-256-GCM + Argon2id
+    // and enforces >= 256-bit keys / no Blowfish / no :h0 on all new writes.
     let mut algorithm = Vec::new();
-    if !pw.data.is_empty() || !pw.headers.is_empty() {
-        for part in parsed.arg("encryption", "aes").split('+') {
+    let encrypting_any = !pw.data.is_empty()
+        || !pw.headers.is_empty()
+        || pw.data_pubkey.is_some()
+        || pw.headers_pubkey.is_some();
+    if encrypting_any || !parsed.all("encryption").is_empty() {
+        let spec = parsed.arg("encryption", darc_arc::encryption::DEFAULT_PQ_ALGORITHM);
+        for part in spec.split('+') {
             match darc_arc::encryption::canonize_for_writing(part) {
-                Some(c) => algorithm.push(c),
-                None => {
-                    eprintln!("ERROR: bad name or parameters in encryption algorithm {part}");
+                Ok(c) => algorithm.push(c),
+                Err(msg) => {
+                    eprintln!("ERROR: {msg}");
                     return 2;
                 }
             }
@@ -2121,6 +2155,7 @@ fn add(
         pw.data.clone(),
         pw.headers.clone(),
     );
+    w.set_pubkeys(pw.data_pubkey.clone(), pw.headers_pubkey.clone());
     if let Some(dc) = dir_comp {
         w.set_dir_compressor(dc);
     }
@@ -2203,7 +2238,9 @@ fn add(
             .collect();
         let src_encrypted = src.compressor.iter().any(|m| darc_arc::block::is_encryption(m));
         let drop_encryption = parsed.all("password").contains(&"-");
-        let reencrypting = src_encrypted && (!pw.data.is_empty() || drop_encryption);
+        let reencrypting = (src_encrypted
+            && (!pw.data.is_empty() || pw.data_pubkey.is_some() || drop_encryption))
+            || (!src_encrypted && pw.data_pubkey.is_some());
 
         let whole = positions.len() == group.len()
             && positions.first() == Some(&0)
@@ -2647,6 +2684,15 @@ fn add(
                 }
             }
             Err(e) => eprintln!("WARNING: can't stat {archive_name}: {e}"),
+        }
+    }
+
+    if let Some(seed) = sign_seed {
+        if let Err(e) =
+            darc_arc::signature::sign_archive_file(std::path::Path::new(archive_name), &seed[..])
+        {
+            eprintln!("ERROR: signing {archive_name}: {e}");
+            return 2;
         }
     }
 
@@ -3677,7 +3723,182 @@ fn cook_passwords(parsed: &options::Parsed, command: &str) -> darc_arc::password
         "a" | "u" | "f" | "m" | "mf" | "c" | "ch" | "k" | "d" | "j" => Prompt::Encryption,
         _ => Prompt::Decryption,
     };
-    cook(&raw, prompt, ask_password)
+    let mut pw = cook(&raw, prompt, ask_password);
+
+    // Load FIPS 203 ML-KEM-1024 public/secret keys when supplied.
+    // Mirroring `-hp`, `--hpubkey` encrypts both headers and data unless
+    // `--pubkey` also supplies a distinct key for data blocks.
+    let hpubkey_arg = parsed.arg("hpubkey", "");
+    if !hpubkey_arg.is_empty() {
+        match darc_arc::encryption::load_mlkem_public_key(std::path::Path::new(hpubkey_arg)) {
+            Ok(ek) => {
+                pw.headers_pubkey = Some(ek.clone());
+                pw.data_pubkey = Some(ek);
+            }
+            Err(e) => {
+                eprintln!("ERROR: --hpubkey={e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let pubkey_arg = parsed.arg("pubkey", "");
+    if !pubkey_arg.is_empty() {
+        match darc_arc::encryption::load_mlkem_public_key(std::path::Path::new(pubkey_arg)) {
+            Ok(ek) => pw.data_pubkey = Some(ek),
+            Err(e) => {
+                eprintln!("ERROR: --pubkey={e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    for sk_path in parsed.all("seckey") {
+        if sk_path.is_empty() {
+            continue;
+        }
+        match darc_arc::encryption::load_mlkem_secret_key(std::path::Path::new(sk_path)) {
+            Ok(seed) => pw.seckeys.push(seed),
+            Err(e) => {
+                eprintln!("ERROR: --seckey={e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    pw
+}
+
+/// Write a secret key file with restrictive `0600` permissions on Unix.
+fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.flush()
+}
+
+/// `darc keygen [--type=mlkem|mldsa] <prefix>` — generate a post-quantum keypair.
+fn run_keygen(prefix: &str, parsed: &options::Parsed) -> i32 {
+    if prefix.is_empty() {
+        eprintln!("usage: darc keygen [--type=mlkem|mldsa] <prefix>");
+        return 2;
+    }
+    let kind = parsed.arg("type", "mlkem").to_ascii_lowercase();
+    let (label, pub_armored, sec_armored) = match kind.as_str() {
+        "mlkem" | "mlkem1024" | "ml-kem-1024" => match darc_crypto::kem::mlkem1024_keygen() {
+            Ok((ek, dk)) => match darc_crypto::kem::encode_public_key_armor(&ek) {
+                Ok(pub_a) => (
+                    "FIPS 203 ML-KEM-1024",
+                    pub_a,
+                    darc_crypto::kem::encode_secret_key_armor(&dk),
+                ),
+                Err(e) => {
+                    eprintln!("ERROR: keygen failed: {e}");
+                    return 2;
+                }
+            },
+            Err(e) => {
+                eprintln!("ERROR: keygen failed: {e}");
+                return 2;
+            }
+        },
+        "mldsa" | "mldsa87" | "ml-dsa-87" => match darc_crypto::sig::mldsa87_keygen() {
+            Ok((vk, sk)) => match darc_crypto::sig::encode_public_key_armor(&vk) {
+                Ok(pub_a) => (
+                    "FIPS 204 ML-DSA-87",
+                    pub_a,
+                    darc_crypto::sig::encode_secret_key_armor(&sk),
+                ),
+                Err(e) => {
+                    eprintln!("ERROR: keygen failed: {e}");
+                    return 2;
+                }
+            },
+            Err(e) => {
+                eprintln!("ERROR: keygen failed: {e}");
+                return 2;
+            }
+        },
+        other => {
+            eprintln!("ERROR: --type={other}: expected mlkem or mldsa");
+            return 2;
+        }
+    };
+
+    let pub_path = format!("{prefix}.pub");
+    let sec_path = format!("{prefix}.sec");
+    let allow_overwrite = parsed.flag("yes") || parsed.arg("overwrite", "") == "+";
+    if !allow_overwrite {
+        for p in [&pub_path, &sec_path] {
+            if std::path::Path::new(p).exists() {
+                eprintln!("ERROR: {p} already exists (pass -y or -o+ to overwrite)");
+                return 2;
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(&pub_path, pub_armored.as_bytes()) {
+        eprintln!("ERROR: {pub_path}: {e}");
+        return 2;
+    }
+    if let Err(e) = write_secret_file(std::path::Path::new(&sec_path), &sec_armored) {
+        eprintln!("ERROR: {sec_path}: {e}");
+        return 2;
+    }
+    println!("Generated {label} keypair:");
+    println!("  public: {pub_path}");
+    println!("  secret: {sec_path}");
+    0
+}
+
+/// `darc sign --signkey=<key.sec> <archive>` — sign an archive with FIPS 204 ML-DSA-87.
+fn run_sign(path: &std::path::Path, parsed: &options::Parsed) -> i32 {
+    let sk_path = parsed.arg("signkey", "");
+    if sk_path.is_empty() {
+        eprintln!("ERROR: sign requires --signkey=<secret-key-file>");
+        return 2;
+    }
+    let seed = match darc_arc::signature::load_secret_key(std::path::Path::new(sk_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ERROR: --signkey={sk_path}: {e}");
+            return 2;
+        }
+    };
+    if let Err(e) = darc_arc::signature::sign_archive_file(path, &seed[..]) {
+        eprintln!("ERROR: signing {}: {e}", path.display());
+        return 2;
+    }
+    println!("Signed {} (FIPS 204 ML-DSA-87 / SHA3-512)", path.display());
+    0
+}
+
+/// `darc verify --verifykey=<key.pub> <archive>` — verify a FIPS 204 ML-DSA-87 signature.
+fn run_verify(path: &std::path::Path, parsed: &options::Parsed) -> i32 {
+    let vk_path = parsed.arg("verifykey", "");
+    if vk_path.is_empty() {
+        eprintln!("ERROR: verify requires --verifykey=<public-key-file>");
+        return 2;
+    }
+    let vk = match darc_arc::signature::load_public_key(std::path::Path::new(vk_path)) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("ERROR: --verifykey={vk_path}: {e}");
+            return 2;
+        }
+    };
+    match darc_arc::signature::verify_archive_file(path, &vk) {
+        Ok(()) => {
+            println!("Signature OK: {} (FIPS 204 ML-DSA-87 / SHA3-512)", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {}: signature verification failed: {e}", path.display());
+            2
+        }
+    }
 }
 
 /// `ask_encryption_password` / `ask_decryption_password` (`CUI.hs:141`).

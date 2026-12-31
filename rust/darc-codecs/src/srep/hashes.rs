@@ -31,6 +31,7 @@
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
+use sha3::{Digest as Sha3Digest, Sha3_512};
 
 /// A block hash, resolved from the archive header's hash tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,19 +39,25 @@ pub enum Hash {
     /// No hash bytes are stored, or the algorithm cannot be verified; either
     /// way there is nothing to check.
     None,
+    /// Legacy MD5 (128-bit) — retained for reading existing `.srep` streams.
     Md5,
+    /// Legacy SHA-1 (160-bit) — retained for reading existing `.srep` streams.
     Sha1,
+    /// SHA-512 (512-bit, post-quantum safe).
     Sha512,
+    /// FIPS 202 SHA3-512 (512-bit, post-quantum safe, DArc extension tag 6).
+    Sha3_512,
     /// A keyed MAC carried in the stream but not verified -- see the module
     /// note. `size` is how many bytes each block stores, which must still be
     /// consumed correctly.
     Unverified(u8),
 }
 
-/// `MD5_SIZE`/`SHA1_SIZE`/`SHA512_SIZE`, and VMAC/SipHash tag lengths.
+/// `MD5_SIZE`/`SHA1_SIZE`/`SHA512_SIZE`/`SHA3_512_SIZE`, and VMAC/SipHash tag lengths.
 const MD5_SIZE: u8 = 16;
 const SHA1_SIZE: u8 = 20;
 const SHA512_SIZE: u8 = 64;
+const SHA3_512_SIZE: u8 = 64;
 const VMAC_TAG: u8 = 16;
 const SIPHASH_TAG: u8 = 8;
 
@@ -65,6 +72,7 @@ impl Hash {
             3 => Hash::Sha512,
             4 => Hash::Unverified(if hash_size != 0 { hash_size } else { VMAC_TAG }),
             5 => Hash::Unverified(if hash_size != 0 { hash_size } else { SIPHASH_TAG }),
+            6 => Hash::Sha3_512,
             // 1 is the placeholder "no hash function" row; anything else is
             // unknown and, like the C, left unchecked.
             _ => Hash::None,
@@ -78,23 +86,19 @@ impl Hash {
             Hash::Md5 => MD5_SIZE as usize,
             Hash::Sha1 => SHA1_SIZE as usize,
             Hash::Sha512 => SHA512_SIZE as usize,
+            Hash::Sha3_512 => SHA3_512_SIZE as usize,
             Hash::Unverified(n) => n as usize,
         }
     }
 
     /// Compute the bytes to store after a block header, for the COMPRESSOR.
-    ///
-    /// `Unverified` returns zeros: those are keyed MACs whose key this port does
-    /// not reproduce. That is fine for `-hash=md5`, which is what the harness
-    /// pins, and any archive written with a keyed hash would fail its own
-    /// verification -- so the caller must not select one until the MAC is
-    /// ported. `stored_bytes()` still gives the right length either way.
     pub fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             Hash::None => Vec::new(),
             Hash::Md5 => Md5::digest(data).to_vec(),
             Hash::Sha1 => Sha1::digest(data).to_vec(),
             Hash::Sha512 => Sha512::digest(data).to_vec(),
+            Hash::Sha3_512 => Sha3_512::digest(data).to_vec(),
             Hash::Unverified(n) => vec![0u8; n as usize],
         }
     }
@@ -108,6 +112,7 @@ impl Hash {
             Hash::Md5 => Md5::digest(data).to_vec(),
             Hash::Sha1 => Sha1::digest(data).to_vec(),
             Hash::Sha512 => Sha512::digest(data).to_vec(),
+            Hash::Sha3_512 => Sha3_512::digest(data).to_vec(),
         };
         // The C compares only `hash_size` bytes; here the stored slice already
         // has that length, and a standard hash's output is exactly it.
@@ -127,12 +132,13 @@ mod tests {
     #[test]
     fn seedless_hashes_verify_and_reject() {
         let data = b"the quick brown fox";
-        for h in [Hash::Md5, Hash::Sha1, Hash::Sha512] {
+        for h in [Hash::Md5, Hash::Sha1, Hash::Sha512, Hash::Sha3_512] {
             let good = match h {
                 Hash::Md5 => Md5::digest(data).to_vec(),
                 Hash::Sha1 => Sha1::digest(data).to_vec(),
                 Hash::Sha512 => Sha512::digest(data).to_vec(),
-                // Exhaustive rather than `_`: the loop above lists the three
+                Hash::Sha3_512 => Sha3_512::digest(data).to_vec(),
+                // Exhaustive rather than `_`: the loop above lists the
                 // seedless hashes, and the crate root denies
                 // clippy::wildcard_enum_match_arm so a new variant has to be
                 // classified here instead of silently landing in this arm.

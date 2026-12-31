@@ -46,9 +46,14 @@ impl Url {
     /// `no_proxy`, so a list given on the command line is applied here by
     /// matching the host ourselves and dropping the proxy for that request.
     pub fn with_proxy(url: &str, proxy: &str, bypass: &str) -> Self {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(crate::pq_tls::pq_crypto_provider())
+            .build();
         let builder = ureq::Agent::config_builder()
             // The reference sets a user agent (URL.cpp:295).
-            .user_agent(concat!("DArc/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("DArc/", env!("CARGO_PKG_VERSION")))
+            .tls_config(tls);
         let builder = match (proxy, host_is_bypassed(url, bypass)) {
             // Not given: leave ureq's environment handling alone.
             ("--", false) => builder,

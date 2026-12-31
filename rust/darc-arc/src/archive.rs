@@ -123,10 +123,11 @@ fn read_range_from_file(path: &std::path::Path, pos: u64, len: u64, name: String
 
 /// `archiveReadFooter` — find the last descriptor and decode the footer.
 pub fn read_footer(data: &[u8], pw: &Passwords) -> Result<(u64, FooterBlock), Error> {
-    let size = data.len() as u64;
+    let effective_len = crate::signature::payload_end_in_slice(data).unwrap_or(data.len());
+    let size = effective_len as u64;
     let scan = block::SCAN_MAX.min(size);
     let from = (size - scan) as usize;
-    let window = data.get(from..).ok_or(Error::NoSignature)?;
+    let window = data.get(from..effective_len).ok_or(Error::NoSignature)?;
 
     let (_at, descriptor) = block::find_descriptor(from as u64, window, window.len())
         .map_err(|_| Error::NoSignature)?;
@@ -149,7 +150,8 @@ pub fn read_footer_from_file(
 ) -> Result<(u64, FooterBlock), Error> {
     use std::io::{Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
+    let file_len = f.metadata()?.len();
+    let size = crate::signature::payload_end_in_file(&mut f, file_len)?.unwrap_or(file_len);
     let scan = block::SCAN_MAX.min(size);
     let from = size - scan;
     let scan_len = usize::try_from(scan).map_err(|_| Error::NoSignature)?;
@@ -171,35 +173,34 @@ pub fn read_footer_from_file(
 }
 
 /// `generateDecryption` over a chain read from the archive — give every
-/// encryption link the key derived from a password that verifies against its
-/// stored check code.
+/// encryption link the key derived from a password or ML-KEM secret key that
+/// verifies against its stored check code.
 ///
 /// A chain with no encryption link is returned as-is without touching the KDF,
-/// which is what keeps an ordinary archive from paying for PBKDF2 iterations it
-/// does not need.
+/// which is what keeps an ordinary archive from paying for KDF work it does
+/// not need.
 pub fn keyed(compressor: &[String], b: &ArchiveBlock, pw: &Passwords) -> Result<Vec<String>, Error> {
     if !compressor.iter().any(|m| crate::block::is_encryption(m)) {
         return Ok(compressor.to_vec());
     }
-    crate::encryption::generate_decryption(compressor, &pw.unpack, &pw.keyfiles).map_err(|e| {
-        match e {
-            crate::encryption::Error::BadPassword => Error::BadPassword { name: b.name() },
-            // Not a password problem: the stored method string is unusable, or
-            // the cipher refused what it named. Both are properties of the
-            // archive, so they report as a bad block rather than sending the
-            // user off to re-type a password that was never wrong.
-            // `BadHex` belongs here for exactly the reason above, and is the
-            // case that used to arrive as `BadPassword`: a damaged salt decoded
-            // short, derived a different key, and failed the check code.
-            other @ (crate::encryption::Error::BadMethod(_)
-            | crate::encryption::Error::Cipher(_)
-            | crate::encryption::Error::BadHex { .. }
-            | crate::encryption::Error::NoEntropy
-            | crate::encryption::Error::Io(_)) => Error::Block {
-                name: b.name(),
-                cause: decompress::Error::BadMethod(other.to_string()),
-            },
-        }
+    crate::encryption::generate_decryption_with_seckeys(
+        compressor,
+        &pw.unpack,
+        &pw.keyfiles,
+        &pw.seckeys,
+    )
+    .map_err(|e| match e {
+        crate::encryption::Error::BadPassword => Error::BadPassword { name: b.name() },
+        other @ (crate::encryption::Error::BadMethod(_)
+        | crate::encryption::Error::MissingSecretKey
+        | crate::encryption::Error::Cipher(_)
+        | crate::encryption::Error::BadHex { .. }
+        | crate::encryption::Error::NoEntropy
+        | crate::encryption::Error::Kem(_)
+        | crate::encryption::Error::Io(_)) => Error::Block {
+            name: b.name(),
+            cause: decompress::Error::BadMethod(other.to_string()),
+        },
     })
 }
 

@@ -142,16 +142,13 @@ fn undo(method: &Method, src: &[u8], hint: usize) -> Result<Vec<u8>, Error> {
         // nothing to size. A chain read straight from an archive has no key
         // here: `generate_decryption` must have run over it first, or `apply`
         // fails on a zero-length key rather than producing plausible garbage.
-        Method::Encryption(e) => {
-            let mut buf = src.to_vec();
-            match e.apply(&mut buf, false) {
-                Ok(()) => Ok(buf),
-                Err(err) => Err(Error::Codec {
-                    method: e.show_stored(),
-                    detail: err.to_string(),
-                }),
-            }
-        }
+        Method::Encryption(e) => match e.apply_vec(src, false) {
+            Ok(buf) => Ok(buf),
+            Err(err) => Err(Error::Codec {
+                method: e.show_stored(),
+                detail: err.to_string(),
+            }),
+        },
         // An unparsed method may still be an external compressor: those are
         // named in darc.toml, not built in, so `Method::parse` cannot know
         // about them and correctly reports Unsupported.
@@ -473,16 +470,13 @@ pub fn compress_one_with(method: &Method, src: &[u8], all_at_once: bool) -> Resu
         // `compress_chain` is given the real chain and the writer stores the
         // other. Encrypting with a keyless method would silently emit
         // plaintext, which is why `apply` fails instead of no-oping.
-        Method::Encryption(e) => {
-            let mut buf = src.to_vec();
-            match e.apply(&mut buf, true) {
-                Ok(()) => Ok(buf),
-                Err(err) => Err(Error::Codec {
-                    method: e.show_stored(),
-                    detail: err.to_string(),
-                }),
-            }
-        }
+        Method::Encryption(e) => match e.apply_vec(src, true) {
+            Ok(buf) => Ok(buf),
+            Err(err) => Err(Error::Codec {
+                method: e.show_stored(),
+                detail: err.to_string(),
+            }),
+        },
         Method::Unsupported(name) => match crate::external::is_external(name) {
             true => crate::external::compress(name, src)
                 .map_err(|detail| Error::Codec { method: name.clone(), detail }),
@@ -909,9 +903,11 @@ fn compress_one_stream(
             crate::encryption::Error::Io(msg) => Error::Io(msg),
             other @ (crate::encryption::Error::BadMethod(_)
             | crate::encryption::Error::BadPassword
+            | crate::encryption::Error::MissingSecretKey
             | crate::encryption::Error::Cipher(_)
             | crate::encryption::Error::NoEntropy
-            | crate::encryption::Error::BadHex { .. }) => {
+            | crate::encryption::Error::BadHex { .. }
+            | crate::encryption::Error::Kem(_)) => {
                 Error::Codec { method: e.show_stored(), detail: other.to_string() }
             }
         }),
@@ -1010,9 +1006,11 @@ fn decompress_one_stream(
             crate::encryption::Error::Io(msg) => Error::Io(msg),
             other @ (crate::encryption::Error::BadMethod(_)
             | crate::encryption::Error::BadPassword
+            | crate::encryption::Error::MissingSecretKey
             | crate::encryption::Error::Cipher(_)
             | crate::encryption::Error::NoEntropy
-            | crate::encryption::Error::BadHex { .. }) => {
+            | crate::encryption::Error::BadHex { .. }
+            | crate::encryption::Error::Kem(_)) => {
                 Error::Codec { method: e.show_stored(), detail: other.to_string() }
             }
         }),

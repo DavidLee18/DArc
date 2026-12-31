@@ -86,12 +86,15 @@ impl Cipher {
     }
 }
 
-/// The chaining mode. `find_mode` (`C_Encryption.cpp:75`) knows these two and
-/// nothing else, and an absent `/mode` in the method string means `ctr`.
+/// The chaining / AEAD mode.
+///
+/// Legacy archives use `ctr` or `cfb`; post-quantum DArc defaults to `gcm`
+/// (chunked streaming AES-256-GCM authenticated encryption).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Ctr,
     Cfb,
+    Gcm,
 }
 
 impl Mode {
@@ -99,6 +102,7 @@ impl Mode {
         match self {
             Mode::Ctr => 0,
             Mode::Cfb => 1,
+            Mode::Gcm => 2,
         }
     }
 
@@ -106,6 +110,7 @@ impl Mode {
         match id {
             0 => Some(Mode::Ctr),
             1 => Some(Mode::Cfb),
+            2 => Some(Mode::Gcm),
             _ => None,
         }
     }
@@ -114,6 +119,7 @@ impl Mode {
         match name {
             "ctr" => Some(Mode::Ctr),
             "cfb" => Some(Mode::Cfb),
+            "gcm" => Some(Mode::Gcm),
             _ => None,
         }
     }
@@ -122,6 +128,7 @@ impl Mode {
         match self {
             Mode::Ctr => "ctr",
             Mode::Cfb => "cfb",
+            Mode::Gcm => "gcm",
         }
     }
 }
@@ -163,9 +170,13 @@ pub fn with_cipher<W: WithCipher>(c: Cipher, key_len: usize, w: W) -> Option<W::
 pub enum Error {
     /// The key length is not one this cipher accepts.
     KeyLength(usize),
-    /// The IV is not exactly one block. CTR and CFB both need a full block to
-    /// start from, and a short one would otherwise panic inside the mode.
+    /// The IV is not the expected length for this cipher and mode.
     IvLength { got: usize, want: usize },
+    /// The requested cipher/mode combination is not supported (e.g., GCM on a
+    /// non-AES-256 cipher, or calling `apply_in_place` on an expanding AEAD).
+    UnsupportedMode,
+    /// AEAD authentication tag verification failed (wrong key or tampered data).
+    AuthenticationFailed,
 }
 
 impl core::fmt::Display for Error {
@@ -173,7 +184,11 @@ impl core::fmt::Display for Error {
         match self {
             Error::KeyLength(n) => write!(f, "{n}-byte key is not valid for this cipher"),
             Error::IvLength { got, want } => {
-                write!(f, "IV is {got} bytes, expected one {want}-byte block")
+                write!(f, "IV is {got} bytes, expected {want} bytes")
+            }
+            Error::UnsupportedMode => write!(f, "unsupported cipher/mode combination"),
+            Error::AuthenticationFailed => {
+                write!(f, "authentication tag verification failed (wrong key or tampered ciphertext)")
             }
         }
     }
@@ -181,17 +196,7 @@ impl core::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Encrypt or decrypt `data` in place.
-///
-/// # Why one call over the whole buffer is the same as `docrypt`'s loop
-///
-/// `docrypt` reads in 256 KB chunks and carries the mode state across them.
-/// 256 KB is a whole number of 8- and 16-byte blocks, so every chunk boundary
-/// is also a block boundary and only the final chunk is ever partial — which
-/// makes a single pass over the concatenation produce identical bytes. This is
-/// only true because of that alignment; a chunk size of, say, 1000 bytes would
-/// not have it, and neither would a caller that split the buffer arbitrarily
-/// and called this twice.
+/// Encrypt or decrypt `data` in place (CTR / CFB only).
 pub fn apply_in_place(
     cipher: Cipher,
     mode: Mode,
@@ -200,6 +205,9 @@ pub fn apply_in_place(
     encrypting: bool,
     data: &mut [u8],
 ) -> Result<(), Error> {
+    if mode == Mode::Gcm {
+        return Err(Error::UnsupportedMode);
+    }
     let want = cipher.block_length();
     if iv.len() != want {
         return Err(Error::IvLength { got: iv.len(), want });
@@ -228,6 +236,7 @@ pub fn apply_in_place(
                     true => cfb::encrypt(&c, self.iv, self.data),
                     false => cfb::decrypt(&c, self.iv, self.data),
                 },
+                Mode::Gcm => return Err(Error::UnsupportedMode),
             }
             Ok(())
         }
@@ -257,8 +266,8 @@ impl core::fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
-/// Encrypt or decrypt `reader` to `writer` in 256 KiB chunks, keeping the
-/// CTR/CFB mode state across chunk boundaries.
+/// Encrypt or decrypt `reader` to `writer` in bounded chunks, keeping mode
+/// state (or AEAD chunk counters) across boundaries.
 pub fn apply_stream<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
     cipher: Cipher,
     mode: Mode,
@@ -268,6 +277,33 @@ pub fn apply_stream<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), StreamError> {
+    if mode == Mode::Gcm {
+        if cipher != Cipher::Aes {
+            return Err(StreamError::Cipher(Error::UnsupportedMode));
+        }
+        if key.len() != crate::aead::KEY_LEN {
+            return Err(StreamError::Cipher(Error::KeyLength(key.len())));
+        }
+        if iv.len() != crate::aead::NONCE_LEN {
+            return Err(StreamError::Cipher(Error::IvLength {
+                got: iv.len(),
+                want: crate::aead::NONCE_LEN,
+            }));
+        }
+        let res = match encrypting {
+            true => crate::aead::encrypt_stream(key, iv, reader, writer),
+            false => crate::aead::decrypt_stream(key, iv, reader, writer),
+        };
+        return res.map_err(|e| match e {
+            crate::aead::AeadError::InvalidKeyOrNonce => {
+                StreamError::Cipher(Error::KeyLength(key.len()))
+            }
+            crate::aead::AeadError::AuthenticationFailed => {
+                StreamError::Cipher(Error::AuthenticationFailed)
+            }
+            crate::aead::AeadError::Io(io) => StreamError::Io(io),
+        });
+    }
     let want = cipher.block_length();
     if iv.len() != want {
         return Err(StreamError::Cipher(Error::IvLength { got: iv.len(), want }));
@@ -323,6 +359,7 @@ pub fn apply_stream<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
                         self.writer.write_all(&buf[..n]).map_err(StreamError::Io)?;
                     }
                 }
+                Mode::Gcm => return Err(StreamError::Cipher(Error::UnsupportedMode)),
             }
             Ok(())
         }

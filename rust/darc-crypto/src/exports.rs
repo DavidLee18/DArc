@@ -111,6 +111,7 @@ impl WithCipher for Stream<'_> {
                     false => st.decrypt(buf),
                 })
             }
+            Mode::Gcm => FREEARC_ERRCODE_INVALID_COMPRESSOR,
         }
     }
 }

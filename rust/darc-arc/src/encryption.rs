@@ -31,18 +31,47 @@
 //! build, and one the reference writes must open with this code. See
 //! `rust/difftest/arc-crypt-check.sh`.
 
+use darc_crypto::aead;
 use darc_crypto::cipher::{apply_in_place, Cipher, Mode};
+use darc_crypto::kdf::{
+    argon2id, ct_eq, hkdf_sha3_512, ARGON2_DEFAULT_LANES, ARGON2_DEFAULT_MEM_KIB,
+    ARGON2_DEFAULT_TIME,
+};
+use darc_crypto::kem;
+use zeroize::Zeroizing;
 
-/// The check code stored beside the salt: `checkCodeSize = 2`
-/// (`Encryption.hs:43`). Two bytes is a 1-in-65536 chance of accepting a wrong
-/// password at this stage — the CRC afterwards is what actually rejects it, and
-/// this only exists to avoid decompressing a whole block to find out.
+/// The check code stored beside the salt for legacy PBKDF2 blocks:
+/// `checkCodeSize = 2` (`Encryption.hs:43`).
 const CHECK_CODE_SIZE: usize = 2;
+
+/// Check code size for post-quantum Argon2id and ML-KEM-1024 blocks (4 bytes =
+/// 32 bits; full authenticity is enforced by the AES-256-GCM tag).
+const PQ_CHECK_CODE_SIZE: usize = 4;
+
+/// Default post-quantum encryption method for newly created encrypted archives:
+/// chunked AES-256-GCM AEAD with Argon2id (64 MiB, 3 iterations, 1 lane) and
+/// strict hex encoding (`:h1`).
+pub const DEFAULT_PQ_ALGORITHM: &str = "aes-256/gcm:a65536:t3:l1:h1";
+
+/// Domain separation label for ML-KEM-1024 + optional password key derivation.
+const MLKEM_KDF_INFO: &[u8] = b"DArc-MLKEM1024-KDF-v1";
 
 /// `MAXKEYSIZE*2+1` (`C_Encryption.h:4`) as `strncopy` bounds it: the field
 /// holds 128 characters and a NUL, so a longer hex value in a method string is
 /// truncated rather than rejected.
 const MAX_HEX_LEN: usize = 128;
+
+/// Key derivation or encapsulation mechanism carried by an encryption link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kdf {
+    /// PBKDF2-HMAC-SHA512 (`:n<iterations>`).
+    Pbkdf2 { iterations: u32 },
+    /// Memory-hard Argon2id (`:a<mem_kib>:t<time>:l<lanes>`).
+    Argon2id { mem_kib: u32, time: u32, lanes: u32 },
+    /// NIST FIPS 203 ML-KEM-1024 public-key encapsulation (`:q<b64url>`),
+    /// optionally hybridised with a password/keyfile via HKDF-SHA3-512.
+    MlKem1024 { ct_b64: String },
+}
 
 /// A parsed encryption method.
 ///
@@ -57,8 +86,12 @@ pub struct Encryption {
     /// Key length in bytes. `parse_ENCRYPTION` resolves an absent or zero
     /// `-NNN` to the cipher's maximum here, so this is never 0.
     pub key_size: usize,
-    /// IV length in bytes = the cipher's block length.
+    /// IV/nonce length in bytes: 12 for GCM, cipher block length for CTR/CFB.
     pub iv_size: usize,
+    /// Active key derivation / encapsulation mode.
+    pub kdf: Kdf,
+    /// Legacy PBKDF2 iteration count (equals `iterations` when `kdf` is
+    /// `Kdf::Pbkdf2`, otherwise `0`).
     pub num_iterations: u32,
     pub rounds: u32,
     /// `:h1` — the key and IV are real hexadecimal.
@@ -83,7 +116,10 @@ pub enum Error {
     /// No password matched the stored check code. The archive is fine; the
     /// password is not — which is `BAD_PASSWORD`, not a corruption report.
     BadPassword,
-    /// The cipher refused the key or IV the method string carried.
+    /// The block is encrypted with ML-KEM-1024 and no `--seckey` was provided.
+    MissingSecretKey,
+    /// The cipher refused the key or IV the method string carried, or AEAD
+    /// authentication failed.
     Cipher(darc_crypto::cipher::Error),
     /// Secure random bytes were unavailable, so no salt or IV could be made.
     /// Falling back to anything weaker would silently produce an archive whose
@@ -91,13 +127,9 @@ pub enum Error {
     NoEntropy,
     /// A hex field in the encryption method is not hexadecimal, or has an odd
     /// number of digits.
-    ///
-    /// Named separately from [`Error::BadMethod`] because it is a different
-    /// diagnosis: the method parsed, and the field it carries is damaged. It
-    /// used to be no diagnosis at all — a short salt derives a different key,
-    /// so the run reported `BadPassword` and sent the user hunting for a
-    /// password that was never wrong.
     BadHex { field: &'static str, value: String },
+    /// ML-KEM-1024 encapsulation or decapsulation failed.
+    Kem(String),
     /// An I/O error while streaming ciphertext or plaintext.
     Io(String),
 }
@@ -106,12 +138,16 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::BadMethod(m) => write!(f, "bad name or parameters in encryption algorithm {m}"),
-            Error::BadPassword => write!(f, "wrong password"),
+            Error::BadPassword => write!(f, "wrong password or secret key"),
+            Error::MissingSecretKey => {
+                write!(f, "archive is encrypted with ML-KEM-1024; supply --seckey=<file>")
+            }
             Error::Cipher(e) => write!(f, "{e}"),
             Error::NoEntropy => write!(f, "no secure random source available"),
             Error::BadHex { field, value } => {
                 write!(f, "the {field} in the encryption method is not valid hex: {value:?}")
             }
+            Error::Kem(msg) => write!(f, "ML-KEM-1024 error: {msg}"),
             Error::Io(msg) => write!(f, "{msg}"),
         }
     }
@@ -131,18 +167,6 @@ pub fn encode16(bytes: &[u8]) -> String {
 
 /// `decode16` (`Utils.hs:582`) — pairs of hex digits, **strictly**.
 ///
-/// `None` for a non-hex character or an odd number of digits, where the
-/// original languages each degraded instead: Haskell's `digitToInt` throws, the
-/// C's `char2int` produces nonsense quietly, and both drop a trailing odd
-/// character. This port used to end the decode at the first bad character and
-/// return what it had.
-///
-/// Returning a SHORT field is the worst of the three. A truncated salt derives a
-/// different key, the check code then fails, and the run reports "wrong
-/// password" — sending the user to hunt for a password that was never wrong,
-/// about a header that is actually damaged. `decode16("abc")` returning one byte
-/// is the same failure in miniature.
-///
 /// This is the strict decoder only. [`decode16_broken`] must keep every one of
 /// its bugs, because it is the only thing that can read an archive written
 /// before `:h1`.
@@ -161,30 +185,10 @@ pub fn decode16(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The **broken** decoder every archive written before the `:h1` parameter
-/// existed needs — `char2int` (`Common.h:594`), now `char2int_broken`:
-///
-/// ```c
-/// static inline int char2int(char c) {return isdigit(c)? c-'0' : tolower(c)-'a';}
-/// ```
-///
-/// `'a'` comes out as **0**, not 10, and `'f'` as 5: the `+10` is missing. The
-/// key and IV reaching the cipher were therefore not the bytes their hex named.
-/// It stayed invisible because the same function ran on both the writing and
-/// the reading side, so every build agreed with itself.
-///
-/// A nibble `v` maps to `v` below 10 and to `v - 10` above, folding 16 values
-/// onto 10 — `'a'` and `'0'` produce the same byte. About 0.75 bits per nibble,
-/// so roughly 208 bits of entropy in a 256-bit AES key, and the IV folded the
-/// same way.
+/// existed needs — `char2int` (`Common.h:594`), now `char2int_broken`.
 ///
 /// **This is kept only to read old archives.** New ones carry `:h1` and use
 /// [`decode16`], which is real hexadecimal. See [`Encryption::hex_fix`].
-///
-/// Only the key and the IV ever went through this. The salt and the check code
-/// are decoded on the *Haskell* side by `Utils.hs:582`, which was always
-/// ordinary hex — which is why a build that decodes all four correctly still
-/// verifies every password and then fails every CRC. The check code never
-/// touches this function, so it cannot detect the mismatch.
 pub fn decode16_broken(s: &str) -> Vec<u8> {
     fn char2int(c: char) -> u8 {
         match c.is_ascii_digit() {
@@ -214,9 +218,28 @@ fn split_once_c(s: &str, sep: char) -> (&str, Option<&str>) {
     }
 }
 
+fn map_aead_error(e: aead::AeadError, key_len: usize, iv_len: usize) -> Error {
+    match e {
+        aead::AeadError::InvalidKeyOrNonce => {
+            if key_len != aead::KEY_LEN {
+                Error::Cipher(darc_crypto::cipher::Error::KeyLength(key_len))
+            } else {
+                Error::Cipher(darc_crypto::cipher::Error::IvLength {
+                    got: iv_len,
+                    want: aead::NONCE_LEN,
+                })
+            }
+        }
+        aead::AeadError::AuthenticationFailed => {
+            Error::Cipher(darc_crypto::cipher::Error::AuthenticationFailed)
+        }
+        aead::AeadError::Io(io) => Error::Io(io.to_string()),
+    }
+}
+
 impl Encryption {
-    /// `parse_ENCRYPTION` (`C_Encryption.cpp:161`), given the name and the
-    /// `':'`-separated parameters that follow it.
+    /// `parse_ENCRYPTION` (`C_Encryption.cpp:161`), extended with post-quantum
+    /// modes (`gcm`), Argon2id (`:a`, `:t`, `:l`), and ML-KEM-1024 (`:q`).
     ///
     /// `None` means "this is not an encryption method", which is exactly what
     /// the C returns and what makes the caller try the next parser.
@@ -230,11 +253,18 @@ impl Encryption {
         };
         let (cipher_name, key_bits) = split_once_c(head, '-');
         let cipher = Cipher::from_name(cipher_name)?;
+        if mode == Mode::Gcm && cipher != Cipher::Aes {
+            return None;
+        }
         // Integer division, and before the zero test: `aes-4` is 4/8 = 0, which
         // then means "the default", not a half-byte key.
         let key_size = match key_bits {
             None => 0,
             Some(bits) => (crate::method::parse_int(bits)? / 8) as usize,
+        };
+        let iv_size = match mode {
+            Mode::Gcm => aead::NONCE_LEN,
+            Mode::Ctr | Mode::Cfb => cipher.block_length(),
         };
 
         let mut p = Encryption {
@@ -244,14 +274,8 @@ impl Encryption {
                 0 => cipher.max_key_length(),
                 n => n,
             },
-            iv_size: cipher.block_length(),
-            // ENCRYPTION_METHOD's constructor, C_Encryption.cpp:93.
-            //
-            // Only ever reached for a method string that names no `:n`, which
-            // means a command line, not an archive: every stored string carries
-            // its own count because ShowCompressionMethod always writes one. So
-            // raising this strengthens NEW archives and leaves old ones decoding
-            // with the 1000 they recorded.
+            iv_size,
+            kdf: Kdf::Pbkdf2 { iterations: 210_000 },
             num_iterations: 210_000,
             rounds: 0,
             hex_fix: false,
@@ -270,7 +294,59 @@ impl Encryption {
                 'i' => p.iv = truncate_hex(value),
                 's' => p.salt = truncate_hex(value),
                 'c' => p.code = truncate_hex(value),
-                'n' => p.num_iterations = crate::method::parse_int(value)?,
+                'n' => {
+                    let iters = crate::method::parse_int(value)?;
+                    p.num_iterations = iters;
+                    p.kdf = Kdf::Pbkdf2 { iterations: iters };
+                }
+                'a' => {
+                    let mem_kib = crate::method::parse_int(value)?;
+                    p.num_iterations = 0;
+                    p.kdf = match p.kdf {
+                        Kdf::Argon2id { time, lanes, .. } => {
+                            Kdf::Argon2id { mem_kib, time, lanes }
+                        }
+                        Kdf::Pbkdf2 { .. } | Kdf::MlKem1024 { .. } => Kdf::Argon2id {
+                            mem_kib,
+                            time: ARGON2_DEFAULT_TIME,
+                            lanes: ARGON2_DEFAULT_LANES,
+                        },
+                    };
+                }
+                't' => {
+                    let time = crate::method::parse_int(value)?;
+                    p.num_iterations = 0;
+                    p.kdf = match p.kdf {
+                        Kdf::Argon2id { mem_kib, lanes, .. } => {
+                            Kdf::Argon2id { mem_kib, time, lanes }
+                        }
+                        Kdf::Pbkdf2 { .. } | Kdf::MlKem1024 { .. } => Kdf::Argon2id {
+                            mem_kib: ARGON2_DEFAULT_MEM_KIB,
+                            time,
+                            lanes: ARGON2_DEFAULT_LANES,
+                        },
+                    };
+                }
+                'l' => {
+                    let lanes = crate::method::parse_int(value)?;
+                    p.num_iterations = 0;
+                    p.kdf = match p.kdf {
+                        Kdf::Argon2id { mem_kib, time, .. } => {
+                            Kdf::Argon2id { mem_kib, time, lanes }
+                        }
+                        Kdf::Pbkdf2 { .. } | Kdf::MlKem1024 { .. } => Kdf::Argon2id {
+                            mem_kib: ARGON2_DEFAULT_MEM_KIB,
+                            time: ARGON2_DEFAULT_TIME,
+                            lanes,
+                        },
+                    };
+                }
+                // ML-KEM-1024 ciphertext (base64url, ~2091 chars — must NOT be
+                // truncated by `truncate_hex`).
+                'q' => {
+                    p.num_iterations = 0;
+                    p.kdf = Kdf::MlKem1024 { ct_b64: value.to_string() };
+                }
                 'r' => p.rounds = crate::method::parse_int(value)?,
                 // Any non-zero value means corrected, as `hexfix?…` in the C
                 // tests it. A build without this case refuses the whole string,
@@ -282,13 +358,7 @@ impl Encryption {
         Some(p)
     }
 
-    /// `ShowCompressionMethod` (`C_Encryption.cpp:143`) — the canonical form,
-    /// which is what `-ae aes` is normalised to on the command line before any
-    /// block is written.
-    ///
-    /// The optional fields print in the order `k i s c`, which is *not* the
-    /// order `generateEncryption` appends them in. Both orders parse the same;
-    /// only this one is what a canonicalising pass produces.
+    /// `ShowCompressionMethod` (`C_Encryption.cpp:143`) — the canonical form.
     pub fn show(&self) -> String {
         let mut s = self.algorithm_prefix();
         for (tag, value) in [("k", &self.key), ("i", &self.iv), ("s", &self.salt), ("c", &self.code)]
@@ -304,10 +374,6 @@ impl Encryption {
 
     /// The chain entry written **into the archive**: salt, check code and IV,
     /// and structurally no key.
-    ///
-    /// `generateEncryption` builds this by string concatenation onto the
-    /// canonical algorithm, in the order `s c i`, and the result is stored
-    /// verbatim — nothing re-canonicalises it — so the order is format.
     pub fn show_stored(&self) -> String {
         format!(
             "{}:s{}:c{}:i{}",
@@ -321,71 +387,111 @@ impl Encryption {
     /// The chain entry that actually **drives the cipher**: key and IV.
     /// Never written to the archive.
     pub fn show_real(&self) -> String {
-        format!("{}:k{}:i{}", self.algorithm_prefix(), self.key, self.iv)
+        let h = match self.hex_fix {
+            true => ":h1",
+            false => "",
+        };
+        match &self.kdf {
+            Kdf::MlKem1024 { .. } => {
+                // Omit the 2091-byte `:q` ciphertext from the ephemeral in-memory
+                // real chain since the symmetric key is already derived.
+                format!(
+                    "{}-{}/{}:r{}{}:k{}:i{}",
+                    self.cipher.name(),
+                    self.key_size * 8,
+                    self.mode.name(),
+                    self.rounds,
+                    h,
+                    self.key,
+                    self.iv
+                )
+            }
+            Kdf::Pbkdf2 { .. } | Kdf::Argon2id { .. } => {
+                format!("{}:k{}:i{}", self.algorithm_prefix(), self.key, self.iv)
+            }
+        }
     }
 
     /// The canonical algorithm with no key material — what `-ae` normalises to
     /// and what both of the above are built on.
     fn algorithm_prefix(&self) -> String {
+        let h = match self.hex_fix {
+            true => ":h1",
+            false => "",
+        };
+        let kdf_part = match &self.kdf {
+            Kdf::Pbkdf2 { iterations } => format!(":n{iterations}"),
+            Kdf::Argon2id { mem_kib, time, lanes } => format!(":a{mem_kib}:t{time}:l{lanes}"),
+            Kdf::MlKem1024 { ct_b64 } => match ct_b64.is_empty() {
+                true => String::new(),
+                false => format!(":q{ct_b64}"),
+            },
+        };
         format!(
-            "{}-{}/{}:n{}:r{}{}",
+            "{}-{}/{}{}:r{}{}",
             self.cipher.name(),
             self.key_size * 8,
             self.mode.name(),
-            self.num_iterations,
+            kdf_part,
             self.rounds,
-            match self.hex_fix {
-                true => ":h1",
-                false => "",
-            }
+            h
         )
     }
 
-    /// Encrypt or decrypt a block in place with the key this method carries.
-    ///
-    /// The key length used is `strlen(key)/2`, **not** `keySize`
-    /// (`C_Encryption.cpp:129`). Those agree for anything this port writes, but
-    /// an archive is free to disagree and the C would follow the hex string, so
-    /// this does too.
-    ///
-    /// Which decoder the hex goes through is [`Encryption::hex_fix`]'s to say,
-    /// and it is not a preference: an archive without `:h1` was written with
-    /// the broken one and can only be read with the broken one. Read
-    /// [`decode16_broken`] before touching this.
-    pub fn apply(&self, data: &mut [u8], encrypting: bool) -> Result<(), Error> {
-        // Not a shared function pointer any more: the two decoders no longer
-        // have the same signature, and that is the point. The `:h1` path is
-        // strict and reports damage; the pre-`:h1` path must keep every bug it
-        // has or the archives it exists for stop opening.
-        let (key, iv) = match self.hex_fix {
-            true => (
-                decode16(&self.key)
-                    .ok_or_else(|| Error::BadHex { field: "key", value: self.key.clone() })?,
+    fn decode_key_iv(&self) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), Error> {
+        match self.hex_fix {
+            true => Ok((
+                Zeroizing::new(
+                    decode16(&self.key)
+                        .ok_or_else(|| Error::BadHex { field: "key", value: self.key.clone() })?,
+                ),
                 decode16(&self.iv)
                     .ok_or_else(|| Error::BadHex { field: "IV", value: self.iv.clone() })?,
-            ),
-            false => (decode16_broken(&self.key), decode16_broken(&self.iv)),
-        };
+            )),
+            false => Ok((Zeroizing::new(decode16_broken(&self.key)), decode16_broken(&self.iv))),
+        }
+    }
+
+    /// Encrypt or decrypt a block in place (for length-preserving CTR/CFB modes).
+    pub fn apply(&self, data: &mut [u8], encrypting: bool) -> Result<(), Error> {
+        let (key, iv) = self.decode_key_iv()?;
         apply_in_place(self.cipher, self.mode, &key, &iv, encrypting, data).map_err(Error::Cipher)
     }
 
-    /// Streaming version of [`Encryption::apply`], using the same `hex_fix` key
-    /// and IV decoding.
+    /// Encrypt or decrypt an in-memory block, supporting both length-preserving
+    /// CTR/CFB and expanding AES-256-GCM AEAD.
+    pub fn apply_vec(&self, data: &[u8], encrypting: bool) -> Result<Vec<u8>, Error> {
+        let (key, iv) = self.decode_key_iv()?;
+        match self.mode {
+            Mode::Gcm => {
+                if self.cipher != Cipher::Aes {
+                    return Err(Error::Cipher(darc_crypto::cipher::Error::UnsupportedMode));
+                }
+                match encrypting {
+                    true => aead::encrypt_vec(&key, &iv, data)
+                        .map_err(|e| map_aead_error(e, key.len(), iv.len())),
+                    false => aead::decrypt_vec(&key, &iv, data)
+                        .map_err(|e| map_aead_error(e, key.len(), iv.len())),
+                }
+            }
+            Mode::Ctr | Mode::Cfb => {
+                let mut buf = data.to_vec();
+                apply_in_place(self.cipher, self.mode, &key, &iv, encrypting, &mut buf)
+                    .map_err(Error::Cipher)?;
+                Ok(buf)
+            }
+        }
+    }
+
+    /// Streaming version of [`Encryption::apply_vec`], supporting CTR, CFB, and
+    /// chunked AES-256-GCM AEAD.
     pub fn apply_stream(
         &self,
         reader: &mut dyn std::io::Read,
         writer: &mut dyn std::io::Write,
         encrypting: bool,
     ) -> Result<(), Error> {
-        let (key, iv) = match self.hex_fix {
-            true => (
-                decode16(&self.key)
-                    .ok_or_else(|| Error::BadHex { field: "key", value: self.key.clone() })?,
-                decode16(&self.iv)
-                    .ok_or_else(|| Error::BadHex { field: "IV", value: self.iv.clone() })?,
-            ),
-            false => (decode16_broken(&self.key), decode16_broken(&self.iv)),
-        };
+        let (key, iv) = self.decode_key_iv()?;
         darc_crypto::cipher::apply_stream(
             self.cipher,
             self.mode,
@@ -401,31 +507,59 @@ impl Encryption {
         })
     }
 
-    /// `deriveKey` (`Encryption.hs:106`) — PBKDF2-HMAC-SHA512 over
-    /// `password ++ keyfile`, split into the key and the check code.
-    ///
-    /// One call produces both, so the check code is not an independent hash of
-    /// anything: it is simply the bytes past the key. That is why
-    /// `check_code_size` is taken from the *stored* code's length on the
-    /// decryption side — asking for more bytes than were stored would change
-    /// nothing about the key but would compare against a longer string.
+    /// Derive key and check code according to [`Encryption::kdf`] (PBKDF2 or Argon2id).
     pub fn derive_key(
         &self,
         password: &[u8],
         salt: &[u8],
         check_code_size: usize,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let mut out = vec![0u8; self.key_size + check_code_size];
-        match darc_crypto::pbkdf2_hmac_sha512(password, salt, self.num_iterations, &mut out) {
-            Ok(()) => {}
-            // Only for an output length the KDF refuses, which needs key_size
-            // to be absurd. An all-zero key is not a silent fallback: the check
-            // code derived alongside it will not match any stored one, so this
-            // fails as a wrong password rather than encrypting with zeros.
-            Err(()) => {}
+    ) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
+        let mut out = Zeroizing::new(vec![0u8; self.key_size + check_code_size]);
+        match &self.kdf {
+            Kdf::Pbkdf2 { iterations } => {
+                let _ = darc_crypto::pbkdf2_hmac_sha512(password, salt, *iterations, &mut out);
+            }
+            Kdf::Argon2id { mem_kib, time, lanes } => {
+                let _ = argon2id(password, salt, *mem_kib, *time, *lanes, &mut out);
+            }
+            Kdf::MlKem1024 { .. } => {
+                // ML-KEM-1024 derivation requires the decapsulated shared secret;
+                // callers use `derive_kem_key` instead.
+            }
         }
-        let code = out.split_off(self.key_size);
-        (out, code)
+        let code = out[self.key_size..].to_vec();
+        let mut key = Zeroizing::new(Vec::with_capacity(self.key_size));
+        key.extend_from_slice(&out[..self.key_size]);
+        (key, code)
+    }
+
+    /// Derive key and check code from an ML-KEM-1024 shared secret plus optional
+    /// password/keyfile bytes using FIPS 202 HKDF-SHA3-512.
+    fn derive_kem_key(
+        &self,
+        shared_secret: &[u8; kem::SHARED_SECRET_LEN],
+        password: &[u8],
+        salt: &[u8],
+        check_code_size: usize,
+    ) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), Error> {
+        let mut ikm = Zeroizing::new(Vec::with_capacity(shared_secret.len() + password.len()));
+        ikm.extend_from_slice(shared_secret);
+        ikm.extend_from_slice(password);
+        let mut out = Zeroizing::new(vec![0u8; self.key_size + check_code_size]);
+        hkdf_sha3_512(&ikm, salt, MLKEM_KDF_INFO, &mut out)
+            .map_err(|_| Error::Kem("HKDF-SHA3-512 output length invalid".into()))?;
+        let code = out[self.key_size..].to_vec();
+        let mut key = Zeroizing::new(Vec::with_capacity(self.key_size));
+        key.extend_from_slice(&out[..self.key_size]);
+        Ok((key, code))
+    }
+
+    /// Check code length to write for this KDF.
+    fn write_check_code_size(&self) -> usize {
+        match self.kdf {
+            Kdf::Pbkdf2 { .. } => CHECK_CODE_SIZE,
+            Kdf::Argon2id { .. } | Kdf::MlKem1024 { .. } => PQ_CHECK_CODE_SIZE,
+        }
     }
 }
 
@@ -440,16 +574,10 @@ fn truncate_hex(value: &str) -> String {
 }
 
 /// `isEncryption` for a method string — see [`crate::block::is_encryption`].
-/// Re-exported here so callers reasoning about encryption do not have to reach
-/// into the block module for it.
 pub use crate::block::is_encryption;
 
-/// `canonizeCompressionMethod` for an encryption algorithm: `"aes"` becomes
-/// `"aes-256/ctr:n1000:r0"`.
-///
-/// `Cmdline.hs:529` runs this over every `'+'`-joined part of `-ae` at parse
-/// time, so what reaches a block is already canonical and every archive this
-/// writes names the key size and mode explicitly.
+/// `canonizeCompressionMethod` for an encryption algorithm (read/legacy parser):
+/// `"aes"` becomes `"aes-256/ctr:n210000:r0"`.
 pub fn canonize(algorithm: &str) -> Option<String> {
     let mut parts = algorithm.split(':');
     let name = parts.next().unwrap_or("");
@@ -457,30 +585,107 @@ pub fn canonize(algorithm: &str) -> Option<String> {
     Encryption::parse(name, &params).map(|e| e.show())
 }
 
-/// `addHexFix` (`Cmdline.hs`) — ask for real hexadecimal in the archive about
-/// to be written, then canonicalise.
+/// Canonicalise and enforce the post-quantum write policy for `-ae` on NEW archives.
 ///
-/// `:h1` goes immediately **after the name**, not at the end. Parameters are
-/// applied left to right and the last wins, so this position leaves `-ae
-/// aes:h0` — deliberately writing an old-format archive, for a build that
-/// predates the parameter — in charge. Appending would override the user
-/// silently, which is the whole failure mode this parameter exists to avoid.
-pub fn canonize_for_writing(algorithm: &str) -> Option<String> {
+/// Deliberate divergence from FreeArc / DArc86:
+/// * Bare `-ae aes` / `-ae aes-256` defaults to authenticated `aes-256/gcm` with
+///   Argon2id (`:a65536:t3:l1:h1`), while explicit `/ctr` or `:n<iters>` are
+///   honoured for 256-bit ciphers (enabling PQ-safe cross-decryption with older
+///   readers when explicitly requested).
+/// * Weak algorithms are **refused** for writing (legacy archives remain fully
+///   readable):
+///   - Blowfish (64-bit block cipher);
+///   - Any key length below 256 bits (`aes-128`, `aes-192`, `serpent-128`, etc.),
+///     because Grover's algorithm halves symmetric security;
+///   - Legacy broken hex decoding (`:h0`), which reduces 256-bit keys to ~208 bits.
+pub fn canonize_for_writing(algorithm: &str) -> Result<String, String> {
     let mut parts = algorithm.split(':');
-    let name = parts.next().unwrap_or("");
-    let mut params: Vec<&str> = vec!["h1"];
-    params.extend(parts);
-    Encryption::parse(name, &params).map(|e| e.show())
+    let raw_name = parts.next().unwrap_or("");
+    let user_params: Vec<&str> = parts.collect();
+
+    let has_explicit_mode = raw_name.contains('/');
+    let has_explicit_kdf = user_params
+        .iter()
+        .any(|p| p.starts_with('n') || p.starts_with('a') || p.starts_with('t') || p.starts_with('l') || p.starts_with('q'));
+
+    // Upgrade bare `aes` / `aes-256` (no `/mode` and no `:n`) to `aes/gcm`.
+    let effective_name = if !has_explicit_mode && !has_explicit_kdf {
+        let (cipher_part, _) = split_once_c(raw_name, '-');
+        if Cipher::from_name(cipher_part) == Some(Cipher::Aes) {
+            format!("{raw_name}/gcm")
+        } else {
+            raw_name.to_string()
+        }
+    } else {
+        raw_name.to_string()
+    };
+
+    let mut params: Vec<&str> = Vec::with_capacity(user_params.len() + 4);
+    params.push("h1");
+    if !has_explicit_kdf {
+        params.push("a65536");
+        params.push("t3");
+        params.push("l1");
+    }
+    params.extend(user_params);
+
+    let e = Encryption::parse(&effective_name, &params)
+        .ok_or_else(|| format!("invalid encryption algorithm {algorithm:?}"))?;
+
+    if e.cipher == Cipher::Blowfish {
+        return Err(
+            "blowfish (64-bit block cipher) is refused for new archives; use aes-256/gcm, serpent-256, or twofish-256 (legacy archives remain readable)".into()
+        );
+    }
+    if e.key_size < 32 {
+        return Err(format!(
+            "{}-{} is refused for new archives: post-quantum security requires >= 256-bit keys (legacy archives remain readable)",
+            e.cipher.name(),
+            e.key_size * 8
+        ));
+    }
+    if !e.hex_fix {
+        return Err(
+            "legacy broken hex encoding (:h0) reduces effective key entropy below 256 bits and is refused for new archives (legacy archives remain readable)".into()
+        );
+    }
+    if e.mode == Mode::Gcm && e.cipher != Cipher::Aes {
+        return Err("GCM authenticated mode is only supported with AES-256".into());
+    }
+    match &e.kdf {
+        Kdf::Pbkdf2 { iterations } => {
+            if *iterations == 0 {
+                return Err("PBKDF2 iteration count (:n) must be at least 1".into());
+            }
+        }
+        Kdf::Argon2id { mem_kib, time, lanes } => {
+            if *mem_kib < 64 || *time == 0 || *lanes == 0 {
+                return Err(format!(
+                    "invalid Argon2id parameters :a{mem_kib}:t{time}:l{lanes} (require a>=64, t>=1, l>=1)"
+                ));
+            }
+        }
+        Kdf::MlKem1024 { .. } => {}
+    }
+
+    Ok(e.show())
 }
 
 /// `generateEncryption` (`Encryption.hs:36`) — for each algorithm in the chain,
 /// draw a fresh salt and IV, derive the key, and return the real and stored
 /// forms.
-///
-/// The salt is `keySize` bytes and the IV is `ivSize`; both come from the OS
-/// entropy source per block, which is what makes two encrypted archives of the
-/// same input differ.
 pub fn generate(algorithms: &[String], password: &[u8]) -> Result<(Vec<String>, Vec<String>), Error> {
+    generate_with_pubkey(algorithms, password, None)
+}
+
+/// Generate per-block encryption chains, optionally encapsulating a fresh
+/// NIST FIPS 203 ML-KEM-1024 shared secret to `pubkey` (hybridised with
+/// `password` via HKDF-SHA3-512 when `password` is non-empty).
+pub fn generate_with_pubkey(
+    algorithms: &[String],
+    password: &[u8],
+    pubkey: Option<&[u8]>,
+) -> Result<(Vec<String>, Vec<String>), Error> {
     let mut real = Vec::with_capacity(algorithms.len());
     let mut stored = Vec::with_capacity(algorithms.len());
     for algorithm in algorithms {
@@ -491,11 +696,20 @@ pub fn generate(algorithms: &[String], password: &[u8]) -> Result<(Vec<String>, 
             Some(e) => e,
             None => return Err(Error::BadMethod(algorithm.clone())),
         };
-        let mut iv = vec![0u8; e.iv_size];
-        let mut salt = vec![0u8; e.key_size];
-        darc_crypto::random::fill_secure(&mut iv).map_err(|_| Error::NoEntropy)?;
-        darc_crypto::random::fill_secure(&mut salt).map_err(|_| Error::NoEntropy)?;
-        let (key, code) = e.derive_key(password, &salt, CHECK_CODE_SIZE);
+        let iv = darc_crypto::random::random_bytes(e.iv_size).map_err(|_| Error::NoEntropy)?;
+        let salt = darc_crypto::random::random_bytes(e.key_size).map_err(|_| Error::NoEntropy)?;
+
+        let (key, code) = if let Some(ek) = pubkey {
+            let (ct, ss) = kem::mlkem1024_encapsulate(ek).map_err(|err| Error::Kem(err.to_string()))?;
+            e.kdf = Kdf::MlKem1024 { ct_b64: kem::encode_ct_b64url(&ct) };
+            e.num_iterations = 0;
+            e.hex_fix = true;
+            e.derive_kem_key(&ss, password, &salt, PQ_CHECK_CODE_SIZE)?
+        } else {
+            let check_len = e.write_check_code_size();
+            e.derive_key(password, &salt, check_len)
+        };
+
         e.key = encode16(&key);
         e.iv = encode16(&iv);
         e.salt = encode16(&salt);
@@ -506,21 +720,22 @@ pub fn generate(algorithms: &[String], password: &[u8]) -> Result<(Vec<String>, 
     Ok((real, stored))
 }
 
-/// `generateDecryption` (`Encryption.hs:53`) — walk a chain read from an
-/// archive and give every encryption link the key derived from a password that
-/// verifies against its stored check code.
-///
-/// Non-encryption links pass through untouched. `Err(BadPassword)` means no
-/// candidate matched, which is `BAD_PASSWORD` at the call site rather than a
-/// corrupt-archive report — the distinction the user sees.
-///
-/// `passwords` is tried in order, each against every keyfile and then against
-/// no keyfile at all (`keyfiles++[""]`, `Encryption.hs:73`), so a password that
-/// needs no keyfile still works when keyfiles are configured.
+/// `generateDecryption` (`Encryption.hs:53`) — password/keyfile decryption.
 pub fn generate_decryption(
     compressor: &[String],
     passwords: &[Vec<u8>],
     keyfiles: &[Vec<u8>],
+) -> Result<Vec<String>, Error> {
+    generate_decryption_with_seckeys(compressor, passwords, keyfiles, &[])
+}
+
+/// Walk a chain read from an archive and resolve every encryption link using
+/// candidate passwords, keyfiles, and/or ML-KEM-1024 secret keys.
+pub fn generate_decryption_with_seckeys(
+    compressor: &[String],
+    passwords: &[Vec<u8>],
+    keyfiles: &[Vec<u8>],
+    seckeys: &[Vec<u8>],
 ) -> Result<Vec<String>, Error> {
     let mut out = Vec::with_capacity(compressor.len());
     for method in compressor {
@@ -535,45 +750,39 @@ pub fn generate_decryption(
             Some(e) => e,
             None => return Err(Error::BadMethod(method.clone())),
         };
-        // The salt and check code were always ordinary hex on both sides, even
-        // before `:h1` — see [`decode16_broken`]'s note on which fields went
-        // through the broken decoder. So both are strict regardless of hex_fix.
         let salt = decode16(&e.salt)
             .ok_or_else(|| Error::BadHex { field: "salt", value: e.salt.clone() })?;
         let stored_code = decode16(&e.code)
             .ok_or_else(|| Error::BadHex { field: "check code", value: e.code.clone() })?;
-        let key = find_key(&e, &salt, &stored_code, passwords, keyfiles)?;
-        // The Haskell appends ":k<key>" to the WHOLE stored string, so the
-        // resulting method still carries the salt and check code. Nothing reads
-        // them again, but keeping them means a chain can be printed back and
-        // still describe the block it came from.
+        let key = match &e.kdf {
+            Kdf::MlKem1024 { ct_b64 } => {
+                find_kem_key(&e, ct_b64, &salt, &stored_code, passwords, keyfiles, seckeys)?
+            }
+            Kdf::Pbkdf2 { .. } | Kdf::Argon2id { .. } => {
+                find_key(&e, &salt, &stored_code, passwords, keyfiles)?
+            }
+        };
         e.key = encode16(&key);
         out.push(format!("{}:k{}", method, e.key));
     }
     Ok(out)
 }
 
-/// `checkPwd` over every candidate: the first password whose derived check code
-/// equals the stored one wins.
-///
-/// When the stored code is **empty** — an archive that recorded no `:c` — every
-/// password "verifies" and the first is used. That is the C's behaviour and it
-/// is not a hole worth closing here: the block's CRC still rejects a wrong key,
-/// just later.
+/// `checkPwd` over every candidate using constant-time check-code comparison.
 fn find_key(
     e: &Encryption,
     salt: &[u8],
     stored_code: &[u8],
     passwords: &[Vec<u8>],
     keyfiles: &[Vec<u8>],
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     for password in passwords {
         // keyfiles ++ [""] -- the empty keyfile is always tried last.
         for keyfile in keyfiles.iter().map(Vec::as_slice).chain(core::iter::once(&[][..])) {
-            let mut candidate = password.clone();
+            let mut candidate = Zeroizing::new(password.clone());
             candidate.extend_from_slice(keyfile);
             let (key, code) = e.derive_key(&candidate, salt, stored_code.len());
-            if code == stored_code {
+            if ct_eq(&code, stored_code) {
                 return Ok(key);
             }
         }
@@ -581,17 +790,60 @@ fn find_key(
     Err(Error::BadPassword)
 }
 
+/// Decapsulate an ML-KEM-1024 ciphertext with candidate secret keys (and
+/// optional hybrid passwords/keyfiles) and verify the check code in constant time.
+fn find_kem_key(
+    e: &Encryption,
+    ct_b64: &str,
+    salt: &[u8],
+    stored_code: &[u8],
+    passwords: &[Vec<u8>],
+    keyfiles: &[Vec<u8>],
+    seckeys: &[Vec<u8>],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    if seckeys.is_empty() {
+        return Err(Error::MissingSecretKey);
+    }
+    let ct = kem::decode_ct_b64url(ct_b64).map_err(|err| Error::Kem(err.to_string()))?;
+    for sk_seed in seckeys {
+        let ss = match kem::mlkem1024_decapsulate(sk_seed, &ct) {
+            Ok(ss) => ss,
+            Err(_) => continue,
+        };
+        // Try provided passwords first, then empty password (for pure-KEM
+        // archives encrypted with --pubkey alone).
+        for password in passwords.iter().map(Vec::as_slice).chain(core::iter::once(&[][..])) {
+            for keyfile in keyfiles.iter().map(Vec::as_slice).chain(core::iter::once(&[][..])) {
+                let mut candidate = Zeroizing::new(password.to_vec());
+                candidate.extend_from_slice(keyfile);
+                if let Ok((key, code)) = e.derive_kem_key(&ss, &candidate, salt, stored_code.len()) {
+                    if ct_eq(&code, stored_code) {
+                        return Ok(key);
+                    }
+                }
+            }
+        }
+    }
+    Err(Error::BadPassword)
+}
+
 /// The bytes a Haskell `String` password becomes on the way into the KDF.
-///
-/// `pbkdf2Hmac` marshals with `map (fromIntegral . ord)` into `Word8`
-/// (`EncryptionLib.hs:33`), so each *character* contributes its low eight bits.
-/// Under GHC the command line has already been decoded from UTF-8 into
-/// characters, which means `-pé` sends **one** byte `0xe9`, not the two bytes
-/// `0xc3 0xa9` the shell passed. Encoding the argument as UTF-8 here — the
-/// obvious thing — would derive a different key and write archives the
-/// reference build cannot open.
 pub fn password_bytes(password: &str) -> Vec<u8> {
     password.chars().map(|c| (u32::from(c) & 0xff) as u8).collect()
+}
+
+/// Read and decode an armored FIPS 203 ML-KEM-1024 public encapsulation key file.
+pub fn load_mlkem_public_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    kem::decode_public_key_armor(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Read and decode an armored FIPS 203 ML-KEM-1024 secret seed file.
+pub fn load_mlkem_secret_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    kem::decode_secret_key_armor(&text)
+        .map(|seed| seed.to_vec())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -838,29 +1090,50 @@ mod tests {
         assert_ne!(decode16_broken(salt_hex)[1], 0xc1, "the two decoders must differ here");
     }
 
-    /// `:h1` goes after the NAME, so a user's own `h` overrides it. Appending
-    /// it instead would make `-ae aes:h0` silently write a corrected archive.
+    /// PQ write policy: bare `aes` upgrades to AES-256-GCM + Argon2id + `:h1`;
+    /// explicit 256-bit CTR/PBKDF2 is allowed; weak ciphers, <256-bit keys,
+    /// and `:h0` are refused for writing while `canonize` keeps reading them.
     #[test]
-    fn the_hex_fix_is_requested_for_writing_and_can_be_overridden() {
-        assert_eq!(canonize_for_writing("aes").as_deref(), Some("aes-256/ctr:n210000:r0:h1"));
+    fn pq_write_policy_enforces_256bit_and_refuses_weak_algorithms() {
         assert_eq!(
-            canonize_for_writing("aes:h0").as_deref(),
-            Some("aes-256/ctr:n210000:r0"),
-            "an explicit h0 must win, for writing an archive an old build can read"
+            canonize_for_writing("aes").as_deref(),
+            Ok("aes-256/gcm:a65536:t3:l1:r0:h1")
         );
         assert_eq!(
-            canonize_for_writing("blowfish/cfb:n5000").as_deref(),
-            Some("blowfish-448/cfb:n5000:r0:h1")
+            canonize_for_writing("aes-256/gcm").as_deref(),
+            Ok("aes-256/gcm:a65536:t3:l1:r0:h1")
         );
-        // Reading is unaffected: canonize does not add anything.
+        assert_eq!(
+            canonize_for_writing("aes/ctr:n210000").as_deref(),
+            Ok("aes-256/ctr:n210000:r0:h1")
+        );
+        assert_eq!(
+            canonize_for_writing("serpent").as_deref(),
+            Ok("serpent-256/ctr:a65536:t3:l1:r0:h1")
+        );
+        assert_eq!(
+            canonize_for_writing("twofish/ctr:n5000").as_deref(),
+            Ok("twofish-256/ctr:n5000:r0:h1")
+        );
+        // Weak algorithms MUST be refused for new archives.
+        assert!(canonize_for_writing("aes:h0").is_err(), ":h0 must be refused");
+        assert!(canonize_for_writing("aes-128").is_err(), "128-bit key must be refused");
+        assert!(canonize_for_writing("aes-192").is_err(), "192-bit key must be refused");
+        assert!(canonize_for_writing("aes-128/gcm").is_err(), "128-bit GCM must be refused");
+        assert!(canonize_for_writing("blowfish").is_err(), "blowfish must be refused");
+        assert!(canonize_for_writing("blowfish/cfb:n5000").is_err(), "blowfish must be refused");
+        assert!(canonize_for_writing("serpent-128").is_err(), "128-bit serpent must be refused");
+        assert!(canonize_for_writing("twofish-192").is_err(), "192-bit twofish must be refused");
+        assert!(canonize_for_writing("serpent/gcm").is_err(), "non-AES GCM must be refused");
+        // Reading is unaffected: canonize still parses every legacy string.
         assert_eq!(canonize("aes").as_deref(), Some("aes-256/ctr:n210000:r0"));
+        assert_eq!(canonize("blowfish/cfb:n5000").as_deref(), Some("blowfish-448/cfb:n5000:r0"));
     }
 
     /// The generator must carry `:h1` into the archive, or every archive it
     /// writes claims the legacy decoding while using the new one.
     #[test]
     fn a_generated_chain_records_which_decoding_it_used() {
-        // :n1000 -- this checks that :h1 reaches the archive, not the KDF cost.
         let alg = vec![canonize_for_writing("aes:n1000").expect("canonizes")];
         let (real, stored) = generate(&alg, b"pw").expect("generates");
         assert!(stored[0].contains(":h1"), "the archive does not record :h1: {}", stored[0]);

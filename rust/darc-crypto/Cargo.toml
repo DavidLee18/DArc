@@ -35,12 +35,20 @@ crate-type = ["staticlib", "rlib"]
 pbkdf2 = { version = "0.13", default-features = false }
 hmac = "0.13"
 sha2 = { version = "0.11", default-features = false }
+sha3 = { version = "0.12.0", default-features = false, features = ["zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aes = "0.9.1"
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 twofish = "0.8.0"
 blowfish = "0.10.0"
 serpent = "0.6.0"
 cipher = "0.5.2"
 getrandom = "0.4.3"
+ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["alloc"] }
+base64 = "0.22"
 
 [build-dependencies]
 bindgen = "0.72"

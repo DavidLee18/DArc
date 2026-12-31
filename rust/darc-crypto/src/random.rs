@@ -26,6 +26,18 @@ pub fn fill_secure(out: &mut [u8]) -> Result<(), getrandom::Error> {
     getrandom::fill(out)
 }
 
+/// Allocate a fresh `Vec<u8>` of `len` cryptographically secure random bytes
+/// directly from the OS CSPRNG without zero-initializing an intermediate buffer.
+pub fn random_bytes(len: usize) -> Result<Vec<u8>, getrandom::Error> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let word = getrandom::u64()?.to_ne_bytes();
+        let take = (len - out.len()).min(word.len());
+        out.extend_from_slice(&word[..take]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::fill_secure;

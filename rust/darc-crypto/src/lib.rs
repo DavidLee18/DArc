@@ -30,11 +30,15 @@
 // better fix that would remove the need.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod aead;
 pub mod cfb;
 pub mod cipher;
 pub mod ffi;
 pub mod exports;
+pub mod kdf;
+pub mod kem;
 pub mod random;
+pub mod sig;
 
 // Serpent is NOT hand-ported: DArc's Serpent is standard Serpent (see
 // rust/cryptref/serpent32.c for why it only looked otherwise), so the

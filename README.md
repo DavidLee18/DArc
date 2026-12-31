@@ -176,6 +176,9 @@ darc "a archive -r ; t archive ; x archive"
 | `u`       | Update files in archive |
 | `v`       | Verbosely list files in archive |
 | `x`       | Extract files from archive (preserving paths) |
+| `keygen`  | Generate post-quantum keypair (`--type=mlkem` or `--type=mldsa`) |
+| `sign`    | Sign an archive with FIPS 204 ML-DSA-87 + SHA3-512 |
+| `verify`  | Verify an archive's ML-DSA-87 signature |
 
 ### Command Examples
 
@@ -293,16 +296,23 @@ Options that take a parameter use `-<opt><value>` or `--<option>=<value>`.
 | `e` | Group by file extension |
 | `s<size>` | Group by block size |
 
-### Encryption
+### Post-Quantum Encryption & Signing
+
+New encrypted archives default to **chunked AES-256-GCM AEAD + Argon2id** (`aes-256/gcm:a65536:t3:l1:r0:h1`). Weak algorithms (Blowfish, keys `< 256` bits, and legacy `:h0`) are refused for new writes while legacy archives remain fully readable. Remote `--original https://...` fetches negotiate **post-quantum TLS 1.3** (`X25519MLKEM768`, `MLKEM1024`, `MLKEM768` + 256-bit cipher suites only).
 
 | Short | Long              | Description |
 |-------|-------------------|-------------|
 | `-p PASSWORD` | `--password=PASSWORD` | Encrypt/decrypt data with PASSWORD |
 | `-hp PASSWORD` | `--HeadersPassword=PASSWORD` | Encrypt/decrypt archive headers and data |
-| `-ae ALGO` | `--encryption=ALGO` | Encryption algorithm: `aes` (default), `blowfish`, `serpent`, `twofish` |
+| `-ae ALGO` | `--encryption=ALGO` | Encryption algorithm: `aes` (default `aes-256/gcm` + Argon2id), `serpent`, `twofish` (256-bit only for new writes) |
 | `-kf FILE` | `--keyfile=FILE`  | Encrypt/decrypt using KEYFILE |
 | `-op PASSWORD` | `--OldPassword=PASSWORD` | Old password used only for decryption |
 | `-okf FILE` | `--OldKeyfile=FILE` | Old keyfile used only for decryption |
+| | `--pubkey=FILE` | Encrypt data blocks to a FIPS 203 ML-KEM-1024 public key (may be combined with `-p` for hybrid mode) |
+| | `--hpubkey=FILE` | Encrypt headers and data to an ML-KEM-1024 public key |
+| | `--seckey=FILE` | Decrypt ML-KEM-1024 blocks using this secret key (also supported in `unarc`) |
+| | `--signkey=FILE` | Sign archive with a FIPS 204 ML-DSA-87 secret key (`SHA3-512` over full archive) |
+| | `--verifykey=FILE` | Verify ML-DSA-87 archive signature before reading/extracting (also supported in `unarc`) |
 
 ### Archive Management
 
