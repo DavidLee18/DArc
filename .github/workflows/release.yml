@@ -453,7 +453,14 @@ jobs:
       run: |
         set -euo pipefail
         zip=$(ls dist/*.zip)
-        unzip -q "$zip" -d unpacked
+        if command -v unzip >/dev/null 2>&1; then
+          echo "unpacking with unzip"; unzip -q "$zip" -d unpacked
+        elif command -v 7z >/dev/null 2>&1; then
+          echo "unpacking with 7z"; 7z x -y -ounpacked "$zip" >/dev/null
+        else
+          echo "unpacking with Expand-Archive"
+          powershell -NoProfile -Command "Expand-Archive -Force '$zip' unpacked"
+        fi
         # darc.exe, not arc.exe: the console binary was renamed and this line
         # was not, so `ls` found nothing, `set -e` killed the step, and publish
         # -- which waits on this job -- could never run. A release has not been
