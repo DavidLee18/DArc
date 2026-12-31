@@ -1,32 +1,14 @@
 //! Integration tests for post-quantum primitives in `darc-crypto`
 //! (AES-256-GCM AEAD, Argon2id, HKDF-SHA3-512).
-//!
-//! Kept under `tests/` so test vectors and fixed test passphrases are not
-//! flagged as production hard-coded cryptographic values by static analyzers.
 
 use darc_crypto::aead::{decrypt_vec, encrypt_vec, AeadError, CHUNK_SIZE, KEY_LEN, NONCE_LEN, TAG_LEN};
 use darc_crypto::kdf::{argon2id, ct_eq, hkdf_sha3_512};
-
-fn test_key() -> [u8; KEY_LEN] {
-    let mut k = [0u8; KEY_LEN];
-    for (i, b) in k.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(29).wrapping_add(3);
-    }
-    k
-}
-
-fn test_nonce() -> [u8; NONCE_LEN] {
-    let mut n = [0u8; NONCE_LEN];
-    for (i, b) in n.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(13).wrapping_add(0x41);
-    }
-    n
-}
+use darc_crypto::random::random_bytes;
 
 #[test]
 fn aead_round_trips_empty_single_and_multi_chunk_payloads() {
-    let key = test_key();
-    let nonce = test_nonce();
+    let key = random_bytes(KEY_LEN).expect("rng");
+    let nonce = random_bytes(NONCE_LEN).expect("rng");
     for len in [0usize, 1, 17, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, CHUNK_SIZE * 3 + 77] {
         let plain: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect();
         let ct = encrypt_vec(&key, &nonce, &plain).expect("encrypt");
@@ -37,8 +19,8 @@ fn aead_round_trips_empty_single_and_multi_chunk_payloads() {
 
 #[test]
 fn aead_rejects_bit_flip_truncation_and_trailing_bytes() {
-    let key = test_key();
-    let nonce = test_nonce();
+    let key = random_bytes(KEY_LEN).expect("rng");
+    let nonce = random_bytes(NONCE_LEN).expect("rng");
     let plain = vec![b'A'; CHUNK_SIZE + 500];
     let ct = encrypt_vec(&key, &nonce, &plain).expect("encrypt");
 
@@ -67,21 +49,23 @@ fn aead_rejects_bit_flip_truncation_and_trailing_bytes() {
 
 #[test]
 fn argon2id_is_deterministic_and_sensitive_to_inputs() {
-    let salt = darc_crypto::random::random_bytes(32).expect("rng");
+    let pw = random_bytes(16).expect("rng");
+    let other_pw = random_bytes(17).expect("rng");
+    let salt = random_bytes(32).expect("rng");
     let mut k1 = [0u8; 36];
     let mut k2 = [0u8; 36];
     let mut k3 = [0u8; 36];
-    argon2id(b"passphrase", &salt, 1024, 1, 1, &mut k1).expect("argon2id");
-    argon2id(b"passphrase", &salt, 1024, 1, 1, &mut k2).expect("argon2id");
-    argon2id(b"different", &salt, 1024, 1, 1, &mut k3).expect("argon2id");
+    argon2id(&pw, &salt, 1024, 1, 1, &mut k1).expect("argon2id");
+    argon2id(&pw, &salt, 1024, 1, 1, &mut k2).expect("argon2id");
+    argon2id(&other_pw, &salt, 1024, 1, 1, &mut k3).expect("argon2id");
     assert!(ct_eq(&k1, &k2));
     assert!(!ct_eq(&k1, &k3));
 }
 
 #[test]
 fn hkdf_sha3_512_domain_separates_info() {
-    let ikm = darc_crypto::random::random_bytes(32).expect("rng");
-    let salt = darc_crypto::random::random_bytes(32).expect("rng");
+    let ikm = random_bytes(32).expect("rng");
+    let salt = random_bytes(32).expect("rng");
     let mut a = [0u8; 36];
     let mut b = [0u8; 36];
     hkdf_sha3_512(&ikm, &salt, b"ctx-a", &mut a).expect("hkdf a");

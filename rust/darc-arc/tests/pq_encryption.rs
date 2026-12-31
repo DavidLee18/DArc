@@ -1,14 +1,12 @@
 //! Integration tests for post-quantum archive encryption in `darc-arc`
 //! (Argon2id + AES-256-GCM AEAD and FIPS 203 ML-KEM-1024 public-key/hybrid modes).
-//!
-//! Kept under `tests/` so test passphrases are not flagged as production
-//! hard-coded cryptographic values by static analyzers.
 
 use darc_arc::encryption::{
     canonize_for_writing, generate, generate_decryption, generate_decryption_with_seckeys,
     generate_with_pubkey, Encryption, Error, DEFAULT_PQ_ALGORITHM,
 };
 use darc_crypto::kem;
+use darc_crypto::random::random_bytes;
 
 fn method_of(s: &str) -> Encryption {
     let mut parts = s.split(':');
@@ -20,7 +18,9 @@ fn method_of(s: &str) -> Encryption {
 #[test]
 fn argon2id_aes256_gcm_round_trip_and_tamper_detection() {
     let alg = vec![canonize_for_writing("aes-256/gcm:a1024:t1:l1").expect("canonizes")];
-    let (real, stored) = generate(&alg, b"quantum-pass").expect("generates");
+    let pw = random_bytes(16).expect("rng");
+    let wrong_pw = random_bytes(17).expect("rng");
+    let (real, stored) = generate(&alg, &pw).expect("generates");
     let plain: Vec<u8> = (0..150_000u32).map(|i| ((i * 31) % 251) as u8).collect();
 
     let ct = method_of(&real[0]).apply_vec(&plain, true).expect("encrypts");
@@ -28,13 +28,9 @@ fn argon2id_aes256_gcm_round_trip_and_tamper_detection() {
     assert!(ct.len() > plain.len(), "GCM adds framing + tags");
 
     // Wrong password fails check code.
-    assert_eq!(
-        generate_decryption(&stored, &[b"wrong-pass".to_vec()], &[]),
-        Err(Error::BadPassword)
-    );
+    assert_eq!(generate_decryption(&stored, &[wrong_pw], &[]), Err(Error::BadPassword));
 
-    let keyed =
-        generate_decryption(&stored, &[b"quantum-pass".to_vec()], &[]).expect("recovers key");
+    let keyed = generate_decryption(&stored, &[pw], &[]).expect("recovers key");
     let pt = method_of(&keyed[0]).apply_vec(&ct, false).expect("decrypts");
     assert_eq!(pt, plain);
 
@@ -52,8 +48,9 @@ fn mlkem1024_public_key_and_hybrid_encryption_round_trip() {
     let alg = vec![DEFAULT_PQ_ALGORITHM.to_string()];
     let plain: Vec<u8> = (0..70_000u32).map(|i| ((i * 17) % 247) as u8).collect();
 
-    // 1. Pure ML-KEM-1024 (no password).
-    let (real, stored) = generate_with_pubkey(&alg, b"", Some(&ek)).expect("encapsulates");
+    // 1. Pure ML-KEM-1024 (empty password).
+    let no_pw = random_bytes(0).expect("rng");
+    let (real, stored) = generate_with_pubkey(&alg, &no_pw, Some(&ek)).expect("encapsulates");
     assert!(stored[0].contains(":q"), "stored method carries :q ciphertext");
     assert!(!stored[0].contains(":k"), "stored method never leaks key");
     let ct = method_of(&real[0]).apply_vec(&plain, true).expect("encrypts");
@@ -75,21 +72,17 @@ fn mlkem1024_public_key_and_hybrid_encryption_round_trip() {
     assert_eq!(pt, plain);
 
     // 2. Hybrid ML-KEM-1024 + password: needs BOTH seckey and password.
+    let hybrid_pw = random_bytes(16).expect("rng");
     let (real_h, stored_h) =
-        generate_with_pubkey(&alg, b"hybrid-pw", Some(&ek)).expect("hybrid encapsulates");
+        generate_with_pubkey(&alg, &hybrid_pw, Some(&ek)).expect("hybrid encapsulates");
     let ct_h = method_of(&real_h[0]).apply_vec(&plain, true).expect("hybrid encrypts");
     assert_eq!(
         generate_decryption_with_seckeys(&stored_h, &[], &[], &[dk.to_vec()]),
         Err(Error::BadPassword),
         "seckey alone must not open a hybrid KEM+password archive"
     );
-    let keyed_h = generate_decryption_with_seckeys(
-        &stored_h,
-        &[b"hybrid-pw".to_vec()],
-        &[],
-        &[dk.to_vec()],
-    )
-    .expect("hybrid decrypts with both");
+    let keyed_h = generate_decryption_with_seckeys(&stored_h, &[hybrid_pw], &[], &[dk.to_vec()])
+        .expect("hybrid decrypts with both");
     let pt_h = method_of(&keyed_h[0]).apply_vec(&ct_h, false).expect("decrypts");
     assert_eq!(pt_h, plain);
 }
