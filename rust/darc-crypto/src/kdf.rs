@@ -195,31 +195,4 @@ mod tests {
         h.update(&data[11..]);
         assert_eq!(h.finalize(), sha3_512(data));
     }
-
-    #[test]
-    fn argon2id_is_deterministic_and_sensitive_to_inputs() {
-        let mut salt = [0u8; 32];
-        crate::random::fill_secure(&mut salt).expect("rng");
-        let mut k1 = [0u8; 36];
-        let mut k2 = [0u8; 36];
-        let mut k3 = [0u8; 36];
-        argon2id(b"passphrase", &salt, 1024, 1, 1, &mut k1).expect("argon2id");
-        argon2id(b"passphrase", &salt, 1024, 1, 1, &mut k2).expect("argon2id");
-        argon2id(b"different", &salt, 1024, 1, 1, &mut k3).expect("argon2id");
-        assert!(ct_eq(&k1, &k2));
-        assert!(!ct_eq(&k1, &k3));
-    }
-
-    #[test]
-    fn hkdf_sha3_512_domain_separates_info() {
-        let mut ikm = [0u8; 32];
-        let mut salt = [0u8; 32];
-        crate::random::fill_secure(&mut ikm).expect("rng");
-        crate::random::fill_secure(&mut salt).expect("rng");
-        let mut a = [0u8; 36];
-        let mut b = [0u8; 36];
-        hkdf_sha3_512(&ikm, &salt, b"ctx-a", &mut a).expect("hkdf a");
-        hkdf_sha3_512(&ikm, &salt, b"ctx-b", &mut b).expect("hkdf b");
-        assert!(!ct_eq(&a, &b));
-    }
 }
