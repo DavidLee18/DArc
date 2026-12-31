@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "darc-arc"
-version = "3.0.4"
+version = "3.1.0"
 dependencies = [
  "darc-codecs",
  "darc-crypto",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "darc-codecs"
-version = "3.0.4"
+version = "3.1.0"
 dependencies = [
  "bindgen",
  "darc-lzma",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "darc-crypto"
-version = "3.0.4"
+version = "3.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -373,18 +373,18 @@ dependencies = [
 
 [[package]]
 name = "darc-lzma"
-version = "3.0.4"
+version = "3.1.0"
 
 [[package]]
 name = "darc-sevenz"
-version = "3.0.4"
+version = "3.1.0"
 dependencies = [
  "sevenz-rust2",
 ]
 
 [[package]]
 name = "darc-unarc"
-version = "3.0.4"
+version = "3.1.0"
 dependencies = [
  "darc-arc",
 ]
